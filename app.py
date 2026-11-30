@@ -2,6 +2,7 @@ import streamlit as st
 import pandas as pd
 import os
 import csv
+import json
 import requests
 import random
 import re
@@ -13,11 +14,7 @@ import io
 import numpy as np
 import urllib.parse
 import hashlib
-import plotly.express as px
 from collections import Counter
-import plotly.graph_objects as go
-from scipy.integrate import odeint
-from scipy.optimize import minimize
 from datetime import datetime
 ##streamlit run app.py
 # --- 1. 設定・パス関連 ---
@@ -38,78 +35,450 @@ if not os.path.exists(LOGIN_FILE):
         writer = csv.writer(f)
         writer.writerow(["id", "name", "password", "role", "level", "exp", "points"])
 
-# ==========================================
-#　githubと同期
-# ==========================================
-def github_sync_engine(local_path, mode="upload"):
-    """GitHubリポジトリにないファイルを反映させるための最終回答"""
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def _read_master_csv_cached(path, modified_ns, file_size, encoding):
+    """更新時刻・サイズをキーにして共通マスターCSVだけを短時間キャッシュする。"""
+    return pd.read_csv(path, encoding=encoding)
+
+
+def read_master_csv(path, encoding="utf_8_sig"):
+    """マスターCSVの読み込み。ファイル更新後は自動的にキャッシュを切り替える。"""
     try:
-        if "GITHUB_TOKEN" not in st.secrets or "GITHUB_REPO" not in st.secrets:
-            return False
+        stat = os.stat(path)
+        return _read_master_csv_cached(path, stat.st_mtime_ns, stat.st_size, encoding).copy()
+    except FileNotFoundError:
+        return pd.DataFrame()
 
-        token = st.secrets["GITHUB_TOKEN"].strip()
-        repo = st.secrets["GITHUB_REPO"].strip()
 
-        # --- [修正の核心] パスの正規化 ---
-        # 1. すべて小文字にして比較（GitHubの仕様に合わせる）
-        # 2. Windowsの区切り文字をスラッシュに
-        github_path = local_path.replace(os.sep, '/').lower().lstrip('/')
+# ==========================================
+# GitHub同期（Private Repository・安全確認付き）
+# ==========================================
 
-        url = f"https://api.github.com/repos/{repo}/contents/{github_path}"
+GITHUB_API = "https://api.github.com"
+GITHUB_SYNC_TIMEOUT = 20
+GITHUB_SYNC_STATE = ".pquest_github_sync_state.json"
 
-        headers = {
-            "Authorization": f"token {token}",
-            "Accept": "application/vnd.github.v3+json"
-        }
+
+def get_github_config():
+    """Secretsを安全に読む。未設定・読み込み失敗時は同期無効。"""
+    try:
+        token = str(st.secrets.get("GITHUB_TOKEN", "")).strip()
+        repo = str(st.secrets.get("GITHUB_REPO", "")).strip()
+        branch = str(st.secrets.get("GITHUB_BRANCH", "main")).strip() or "main"
+        approved = str(st.secrets.get("GITHUB_DATA_APPROVED", "false")).strip().lower() == "true"
+    except Exception:
+        return None
+    if not token or not repo or "/" not in repo:
+        return None
+    owner, name = repo.split("/", 1)
+    if not owner.strip() or not name.strip() or " " in repo:
+        return None
+    return {
+        "token": token,
+        "repo": repo,
+        "branch": branch,
+        "approved": approved,
+    }
+
+
+def github_headers(config):
+    return {
+        "Authorization": f"Bearer {config['token']}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def _github_repo_metadata(repo, token):
+    """リポジトリの公開/非公開状態と既定ブランチを確認する。"""
+    response = requests.get(
+        f"{GITHUB_API}/repos/{repo}",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+        },
+        timeout=GITHUB_SYNC_TIMEOUT,
+    )
+    if response.status_code != 200:
+        return {"ok": False, "status": response.status_code, "message": response.text[:300]}
+    data = response.json()
+    return {
+        "ok": True,
+        "private": bool(data.get("private", False)),
+        "default_branch": data.get("default_branch", "main"),
+        "full_name": data.get("full_name", repo),
+        "permissions": data.get("permissions", {}),
+    }
+
+
+def github_sync_preflight(force=False):
+    """同期前の必須検査。Privateでないリポジトリには一切データを送受信しない。"""
+    config = get_github_config()
+    if not config:
+        return False, "GitHub接続情報が不足しています。GITHUB_TOKEN と GITHUB_REPO を確認してください。", None
+    if not config.get("approved"):
+        return False, "院内の情報管理担当者による利用承認が未設定です。公開設定を確認し、承認後に GITHUB_DATA_APPROVED=true としてください。", None
+
+    try:
+        meta = _github_repo_metadata(config["repo"], config["token"])
+    except requests.RequestException as exc:
+        return False, f"GitHubへの接続に失敗しました: {exc}", None
+
+    if not meta.get("ok"):
+        return False, f"GitHubリポジトリを確認できません（HTTP {meta.get('status')}）。トークン権限とowner/repoを確認してください。", None
+
+    if not meta.get("private"):
+        return False, "このリポジトリはPublicです。個人の学習履歴等を同期しないよう、同期を停止しました。Privateに変更してから再確認してください。", meta
+
+    config["branch"] = meta.get("default_branch") or config["branch"]
+    permissions = meta.get("permissions") or {}
+    if permissions and not permissions.get("push", False):
+        return False, "このトークンにはリポジトリへの書き込み権限がありません。Contents: Read and write を確認してください。", meta
+
+    return True, "Private Repositoryを確認しました。", {**meta, "config": config}
+
+
+def _github_allowed_path(path):
+    """同期対象を限定。認証CSV・秘密情報・設定ファイルはGitHubへ送らない。"""
+    normalized = str(path).replace("\\", "/").lstrip("./")
+    lower = normalized.lower()
+
+    if not (lower.startswith("assets/users/") or lower.startswith("assets/spread_data/")):
+        return False
+    if lower.endswith("login_data.csv") or "password" in lower or "secret" in lower or "token" in lower:
+        return False
+    if lower.startswith("assets/users/"):
+        # ユーザーディレクトリ配下のデータファイルのみ許可
+        return lower.endswith(".csv")
+    # 共通マスターCSVのみ。患者情報・バイナリ資料等は対象外。
+    return lower.startswith("assets/spread_data/") and lower.endswith(".csv")
+
+
+def _load_github_sync_state():
+    try:
+        if os.path.exists(GITHUB_SYNC_STATE):
+            with open(GITHUB_SYNC_STATE, "r", encoding="utf-8") as state_file:
+                data = json.load(state_file)
+                return data if isinstance(data, dict) else {}
+    except Exception as exc:
+        print(f"同期状態ファイルを読み込めません: {exc}")
+    return {}
+
+
+def _save_github_sync_state(state):
+    """同期済みSHAをローカルに原子的に保存する。"""
+    temp_path = GITHUB_SYNC_STATE + ".tmp"
+    try:
+        with open(temp_path, "w", encoding="utf-8") as state_file:
+            json.dump(state, state_file, ensure_ascii=False, indent=2)
+        os.replace(temp_path, GITHUB_SYNC_STATE)
+        return True
+    except Exception as exc:
+        print(f"同期状態ファイルを保存できません: {exc}")
+        try:
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
+        except Exception:
+            pass
+        return False
+
+
+def github_sync_engine(local_path, mode="upload"):
+    """GitHub Contents APIで1ファイルを同期。競合時は上書きせず失敗を返す。"""
+    if not _github_allowed_path(local_path):
+        print(f"GitHub同期対象外のためスキップ: {local_path}")
+        return False
+
+    ok, message, result = github_sync_preflight()
+    if not ok:
+        print(f"GitHub同期停止: {message}")
+        return False
+
+    config = result["config"]
+    relative_path = str(local_path).replace("\\", "/").lstrip("./")
+    encoded_path = urllib.parse.quote(relative_path, safe="/")
+    url = f"{GITHUB_API}/repos/{config['repo']}/contents/{encoded_path}"
+    headers = github_headers(config)
+
+    try:
+        state = _load_github_sync_state()
+        last_known_sha = state.get(relative_path)
 
         if mode == "upload":
-            if not os.path.exists(local_path):
+            if not os.path.isfile(local_path):
                 return False
 
-            # 既存ファイルのSHAを取得
-            res = requests.get(url, headers=headers)
+            with open(local_path, "rb") as file_obj:
+                local_bytes = file_obj.read()
+
+            if len(local_bytes) > 900_000:
+                print(f"同期対象ファイルが大きすぎます（900KB超）: {relative_path}")
+                return False
+
+            current = requests.get(
+                url, headers=headers, params={"ref": config["branch"]},
+                timeout=GITHUB_SYNC_TIMEOUT
+            )
+
             sha = None
-            if res.status_code == 200:
-                sha = res.json().get("sha")
+            if current.status_code == 200:
+                remote_data = current.json()
+                sha = remote_data.get("sha")
+                remote_text = remote_data.get("content", "")
+                remote_bytes = base64.b64decode(remote_text) if remote_text.strip() else b""
 
-            # ファイルをBase64変換
-            with open(local_path, "rb") as f:
-                content = base64.b64encode(f.read()).decode("utf-8")
+                # 初回接続時は内容が同じ場合だけ同期済み基準を確立する。
+                if last_known_sha is None:
+                    if remote_bytes == local_bytes:
+                        state[relative_path] = sha
+                        _save_github_sync_state(state)
+                        return True
+                    print(f"初回同期の内容不一致。自動上書きを停止: {relative_path}")
+                    return False
 
-            # データ構築
-            data = {
-                "message": f"Sync: {github_path}",
-                "content": content,
-                "branch": "main"
+                # 前回同期時からリモートが変わっていれば、古いローカルで上書きしない。
+                if sha != last_known_sha:
+                    print(f"同期競合を検出。リモートを上書きせず保留: {relative_path}")
+                    return False
+
+            elif current.status_code == 404:
+                if last_known_sha is not None:
+                    print(f"GitHub側でファイルが削除されています。自動再作成を停止: {relative_path}")
+                    return False
+            else:
+                print(f"GitHub SHA取得失敗 ({current.status_code}): {current.text[:300]}")
+                return False
+
+            payload = {
+                "message": f"P-Quest sync: {relative_path}",
+                "content": base64.b64encode(local_bytes).decode("ascii"),
+                "branch": config["branch"],
             }
             if sha:
-                data["sha"] = sha
+                payload["sha"] = sha
 
-            # 書き込み実行
-            put_res = requests.put(url, json=data, headers=headers)
-
-            if put_res.status_code in [200, 201]:
-                print(f"✅ 反映成功: {github_path}")
+            response = requests.put(
+                url, headers=headers, json=payload, timeout=GITHUB_SYNC_TIMEOUT
+            )
+            if response.status_code in (200, 201):
+                returned_sha = response.json().get("content", {}).get("sha")
+                if returned_sha:
+                    state[relative_path] = returned_sha
+                    _save_github_sync_state(state)
+                print(f"GitHub同期成功: {relative_path}")
                 return True
+            if response.status_code == 409:
+                print(f"GitHub同期競合。リモートを上書きせず保留: {relative_path}")
             else:
-                # 依然として404が出る場合、GitHub上のURLを直接叩く「強行手段」のログ
-                print(f"❌ 失敗({put_res.status_code}): {put_res.text}")
-                print(f"🔍 URL: {url}")
-                return False
-
-        elif mode == "download":
-            res = requests.get(url, headers=headers)
-            if res.status_code == 200:
-                content = base64.b64decode(res.json()["content"])
-                os.makedirs(os.path.dirname(os.path.abspath(local_path)), exist_ok=True)
-                with open(local_path, "wb") as f:
-                    f.write(content)
-                return True
+                print(f"GitHub同期失敗 ({response.status_code}): {response.text[:300]}")
             return False
 
-    except Exception as e:
-        print(f"エンジン例外エラー: {e}")
+        if mode == "download":
+            response = requests.get(
+                url, headers=headers, params={"ref": config["branch"]},
+                timeout=GITHUB_SYNC_TIMEOUT
+            )
+            if response.status_code == 404:
+                return False
+            if response.status_code != 200:
+                print(f"GitHubダウンロード失敗 ({response.status_code}): {response.text[:300]}")
+                return False
+
+            remote_data = response.json()
+            content_text = remote_data.get("content", "")
+            if not content_text.strip():
+                return False
+            raw_content = base64.b64decode(content_text)
+
+            # 既存ローカルファイルがある場合は上書きしない。
+            if os.path.exists(local_path):
+                with open(local_path, "rb") as file_obj:
+                    local_bytes = file_obj.read()
+                if local_bytes == raw_content:
+                    state[relative_path] = remote_data.get("sha")
+                    _save_github_sync_state(state)
+                    return True
+                print(f"ローカルとGitHubの内容が異なるため、ダウンロード上書きを停止: {relative_path}")
+                return False
+
+            os.makedirs(os.path.dirname(os.path.abspath(local_path)), exist_ok=True)
+            with open(local_path, "wb") as file_obj:
+                file_obj.write(raw_content)
+            state[relative_path] = remote_data.get("sha")
+            _save_github_sync_state(state)
+            return True
+
         return False
+
+    except requests.RequestException as exc:
+        print(f"GitHub通信エラー: {exc}")
+        return False
+    except Exception as exc:
+        print(f"GitHub同期例外: {exc}")
+        return False
+
+
+def sync_all_assets_recursive(u_id, mode="download"):
+    """
+    初回復元用。ローカルに存在するファイルは上書きしない。
+    login_data.csvは平文パスワードを含むため同期対象外。
+    """
+    if not u_id or u_id == "guest":
+        return
+
+    ok, message, result = github_sync_preflight()
+    if not ok:
+        print(f"GitHub初回同期をスキップ: {message}")
+        return
+
+    config = result["config"]
+    headers = github_headers(config)
+    # 共通マスターはホストPCで共有されるため、ログインごとに取得しない。
+    target_dirs = [f"assets/users/{u_id}"]
+
+    def list_remote_files(path):
+        response = requests.get(
+            f"{GITHUB_API}/repos/{config['repo']}/contents/{urllib.parse.quote(path, safe='/')}",
+            headers=headers, params={"ref": config["branch"]},
+            timeout=GITHUB_SYNC_TIMEOUT
+        )
+        if response.status_code == 404:
+            return []
+        if response.status_code != 200:
+            print(f"GitHub一覧取得失敗 ({response.status_code}): {path}")
+            return []
+        found = []
+        for item in response.json():
+            if item.get("type") == "file":
+                found.append(item.get("path"))
+            elif item.get("type") == "dir":
+                found.extend(list_remote_files(item.get("path", "")))
+        return found
+
+    try:
+        remote_files = []
+        for folder in target_dirs:
+            remote_files.extend(list_remote_files(folder))
+
+        # 既存ローカルファイルを保護し、存在しないファイルだけを初回復元する。
+        missing_files = [
+            f for f in remote_files
+            if f and _github_allowed_path(f) and not os.path.exists(f)
+        ]
+        total = len(missing_files)
+        if not total:
+            print("GitHub初回復元: 取得が必要なファイルはありません。")
+            return
+
+        placeholder = st.empty()
+        with placeholder.container():
+            progress, label = render_sync_ui("📥 GitHubから不足ファイルを復元中")
+            for index, remote_path in enumerate(missing_files, start=1):
+                github_sync_engine(remote_path, mode="download")
+                percent = int(index / total * 100)
+                progress.progress(percent)
+                label.markdown(f"**{index} / {total}** ({percent}%)")
+        placeholder.empty()
+
+    except requests.RequestException as exc:
+        print(f"GitHub初回復元の通信エラー: {exc}")
+
+
+LOCAL_SYNC_FINGERPRINTS = ".pquest_local_sync_fingerprints.json"
+
+
+def _load_local_sync_fingerprints():
+    try:
+        with open(LOCAL_SYNC_FINGERPRINTS, "r", encoding="utf-8") as fp:
+            data = json.load(fp)
+            return data if isinstance(data, dict) else {}
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return {}
+
+
+def _save_local_sync_fingerprints(data):
+    temp = LOCAL_SYNC_FINGERPRINTS + ".tmp"
+    try:
+        with open(temp, "w", encoding="utf-8") as fp:
+            json.dump(data, fp, ensure_ascii=False, indent=2)
+        os.replace(temp, LOCAL_SYNC_FINGERPRINTS)
+    except OSError as exc:
+        print(f"同期フィンガープリントを保存できません: {exc}")
+        try:
+            if os.path.exists(temp):
+                os.remove(temp)
+        except OSError:
+            pass
+
+
+def _file_fingerprint(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as fp:
+        for chunk in iter(lambda: fp.read(131072), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def sync_user_assets(u_id, mode="upload", scope="user"):
+    """変更された職員別CSVだけをGitHubへバックアップする。"""
+    if not u_id or u_id == "guest" or mode != "upload":
+        return False
+    ok, message, _ = github_sync_preflight()
+    if not ok:
+        print(f"GitHubユーザー同期をスキップ: {message}")
+        return False
+    if scope == "drive":
+        print("資料ライブラリは自動同期対象外です。院内承認と別途設計が必要です。")
+        return False
+
+    folder = f"assets/users/{u_id}"
+    files_to_save = []
+    if os.path.exists(folder):
+        for root, _, files in os.walk(folder):
+            for filename in files:
+                full_path = os.path.join(root, filename)
+                if _github_allowed_path(full_path):
+                    files_to_save.append(full_path)
+    if not files_to_save:
+        return True
+
+    fingerprints = _load_local_sync_fingerprints()
+    changed_files, current_hashes = [], {}
+    for file_path in files_to_save:
+        try:
+            digest = _file_fingerprint(file_path)
+            current_hashes[file_path] = digest
+            if fingerprints.get(file_path) != digest:
+                changed_files.append(file_path)
+        except OSError as exc:
+            print(f"同期対象ファイルを確認できません: {file_path}: {exc}")
+
+    # 変更がなければGitHub API通信を行わない。
+    if not changed_files:
+        return True
+
+    all_success = True
+    placeholder = st.empty()
+    with placeholder.container():
+        progress, label = render_sync_ui("💾 変更された学習データだけをGitHubへ同期中")
+        total = len(changed_files)
+        for index, file_path in enumerate(changed_files, start=1):
+            if github_sync_engine(file_path, mode="upload"):
+                fingerprints[file_path] = current_hashes[file_path]
+                _save_local_sync_fingerprints(fingerprints)
+            else:
+                all_success = False
+            percent = int(index / total * 100)
+            progress.progress(percent)
+            label.markdown(f"**{index} / {total}** ({percent}%)")
+    placeholder.empty()
+    return all_success
+
+
 # 共通UIヘルパー（中央プログレス表示）
 def render_sync_ui(title_text):
     st.markdown("""
@@ -134,111 +503,6 @@ def render_sync_ui(title_text):
     p_bar = st.progress(0)
     p_text = st.empty()
     return p_bar, p_text
-# ロード処理
-def sync_all_assets_recursive(u_id, mode="download"):
-    try:
-        token = st.secrets["GITHUB_TOKEN"]
-        repo = st.secrets["GITHUB_REPO"]
-        headers = {"Authorization": f"token {token}"}
-        target_dirs = ["assets/spread_data", f"assets/users/{u_id}"]
-
-        def get_files_recursive(path):
-            res = requests.get(f"https://api.github.com/repos/{repo}/contents/{path}", headers=headers)
-            if res.status_code != 200: return []
-            files = []
-            for item in res.json():
-                if item["type"] == "file":
-                    files.append(item["path"])
-                elif item["type"] == "dir":
-                    files.extend(get_files_recursive(item["path"]))
-            return files
-
-        all_target_files = []
-        for directory in target_dirs:
-            all_target_files.extend(get_files_recursive(directory))
-
-        if all_target_files:
-            placeholder = st.empty()
-            with placeholder.container():
-                p_bar, p_text = render_sync_ui("📥 データを読込中")
-                total = len(all_target_files)
-                for i, f_path in enumerate(all_target_files):
-                    github_sync_engine(f_path, mode="download")
-                    percent = int((i + 1) / total * 100)
-                    p_bar.progress(percent)
-                    p_text.markdown(f"**{i + 1} / {total}** ({percent}%)")
-            placeholder.empty()
-    except Exception as e:
-        print(f"Recursive Load Error: {e}")
-# セーブ処理
-def sync_user_assets(u_id, mode="upload", scope="user"):
-    """
-    GitHub同期：指定された範囲(scope)のみをスキャンして同期する
-    scope="user"  : 自分の日誌や成績のみ (高速)
-    scope="drive" : 資料ライブラリのみ
-    scope="all"   : 全体 (従来通り)
-    """
-    if not u_id or u_id == 'guest': return
-
-    token = st.secrets["GITHUB_TOKEN"]
-    repo = st.secrets["GITHUB_REPO"]
-    headers = {"Authorization": f"token {token}", "Accept": "application/vnd.github.v3+json"}
-
-    # --- 修正ポイント：scopeによってスキャンするフォルダを限定する ---
-    if scope == "user":
-        target_folders = [f"assets/users/{u_id}"]
-    elif scope == "drive":
-        target_folders = ["assets/drive_data"]
-    elif scope == "all":
-        target_folders = [f"assets/users/{u_id}", "assets/drive_data"]
-    else:
-        target_folders = [f"assets/users/{u_id}"]  # デフォルトはユーザーのみ
-
-    files_to_save = []
-    for folder in target_folders:
-        if os.path.exists(folder):
-            for root, _, files in os.walk(folder):
-                for file in files:
-                    files_to_save.append(os.path.join(root, file))
-
-    if files_to_save:
-        placeholder = st.empty()
-        with placeholder.container():
-            # scopeによって表示文言を変えると分かりやすい
-            title_msg = "💾 パーソナルデータを保存中" if scope == "user" else "💾 共有ドライブを保存中"
-            p_bar, p_text = render_sync_ui(title_msg)
-            total = len(files_to_save)
-
-            for i, f_path in enumerate(files_to_save):
-                github_path = f_path.replace(os.sep, '/')
-                url = f"https://api.github.com/repos/{repo}/contents/{github_path}"
-
-                res = requests.get(url, headers=headers)
-                should_upload = False
-
-                if res.status_code == 404:
-                    print(f"💡 GitHub未存在のため新規追加判定: {github_path}")
-                    should_upload = True
-                elif res.status_code == 200:
-                    # 改行コードの揺れを排除するためにstrip()を追加
-                    remote_content = res.json().get("content", "").replace("\n", "").strip()
-                    with open(f_path, "rb") as f:
-                        local_content = base64.b64encode(f.read()).decode("ascii").strip()
-
-                    if remote_content != local_content:
-                        print(f"💡 差分検知のため更新判定: {github_path}")
-                        should_upload = True
-
-                if should_upload:
-                    # エンジンの実行結果を受け取る
-                    success = github_sync_engine(f_path, mode="upload")
-                    if not success:
-                        print(f"⚠️ {github_path} のアップロードに失敗しました。")
-
-                percent = int((i + 1) / total * 100)
-                p_bar.progress(percent)
-                p_text.markdown(f"**{i + 1} / {total}** ({percent}%)")
-        placeholder.empty()
 # ==========================================
 #　ログイン画面
 # ==========================================
@@ -348,12 +612,8 @@ def check_login(user_id, password):
         return {"id": "admin", "name": "管理者", "role": "管理者", "level": 99, "exp": 0, "points": 0}
 
     # --- ログイン前に最新の名簿(spread_data)をGitHubから取得 ---
-    try:
-        # assets/spread_data/login_users.csv を狙い撃ちでDL
-        # (github_sync_engineはパスを小文字化して処理するのでそのまま渡してOK)
-        github_sync_engine(LOGIN_FILE, mode="download")
-    except Exception as e:
-        print(f"ログイン時の名簿更新に失敗（オフラインの可能性があります）: {e}")
+    # login_data.csvには平文パスワードが含まれる旧形式のため、GitHubから取得しない。
+    # 認証名簿は現在のホストPC上のローカルファイルを使用する。
 
     # CSVの読み込みと照合
     if not os.path.exists(LOGIN_FILE):
@@ -382,15 +642,7 @@ def register_user(user_id, user_name, user_pw, role):
     user_dir = os.path.join(USERS_BASE_DIR, str(user_id))
     os.makedirs(user_dir, exist_ok=True)
 
-    # --- GitHubへ最新名簿をアップロード ---
-    try:
-        # 名簿ファイルをピンポイントで同期
-        success = github_sync_engine(LOGIN_FILE, mode="upload")
-        if not success:
-            print("警告: 名簿のGitHub同期に失敗しました（ローカルには保存済み）")
-    except Exception as e:
-        print(f"同期エラー: {e}")
-
+    # login_data.csvは旧形式で平文パスワードを含むためGitHubへアップロードしない。
     return True, f"登録が完了しました！（役職: {role}）"
 def show_signup_page():
     """新規登録画面"""
@@ -495,276 +747,6 @@ def calculate_user_stats(u_id):
 # ==========================================
 #　ゲスト画面
 # ==========================================
-def show_guest_menu():
-    """ゲスト用メイン画面（機能を制限したスリム版）"""
-
-    # --- 1. コンパクト・ヘッダー (ゲスト版) ---
-    st.markdown("<div class='header-box'>", unsafe_allow_html=True)
-
-    # カラム比率を調整
-    h_col1, h_col2, h_col4 = st.columns([1.5, 2.0, 2.5])
-
-    with h_col1:
-        st.markdown(
-            f"<div class='user-info'>👤 ゲスト様 <span class='level-label'>閲覧のみ</span></div>",
-            unsafe_allow_html=True)
-
-    with h_col2:
-        # ゲストは進捗を保存しないので、案内を表示
-        st.info("💡 職員登録すると学習履歴が保存されます")
-
-    with h_col4:
-        st.markdown('<div class="compact-btn-container">', unsafe_allow_html=True)
-        # ゲスト用のボタン：検索と終了のみ
-        inner_cols = st.columns(2)
-
-        with inner_cols[1]:
-            if st.button("🚪 終了", key="g_logout", type="primary", use_container_width=True):
-                st.session_state.clear()
-                st.rerun()
-        st.markdown('</div>', unsafe_allow_html=True)
-
-    # --- 2. メインメニュー（ゲストが閲覧可能なものに限定） ---
-    st.markdown("<h3 style='text-align: center; margin-bottom: 25px; color: #475569;'>GUEST MENU</h3>",
-                unsafe_allow_html=True)
-
-    # ゲストに見せても良い項目だけを抽出
-    m_col1, m_col2 = st.columns(2)
-    guest_items = [
-        {"title": "📝 問題演習 (体験)", "id": "quiz", "col": m_col2},
-    ]
-
-    for item in guest_items:
-        with item['col']:
-            if st.button(item['title'], key=f"guest_{item['id']}", use_container_width=True):
-                # クイズなどの場合は「保存されません」と警告を出してもいいかも
-                if item['id'] == 'quiz':
-                    st.warning("ゲストモードでは回答結果は保存されません。")
-                st.session_state['page'] = item['id']
-                st.rerun()
-# ==========================================
-#　メインメニュー
-# ==========================================
-@st.dialog("👤 進捗詳細（閲覧専用）")
-def show_user_progress_detail(n_user):
-    """選択された新人の各進捗の詳細情報を表示するダイアログ（修正不可）"""
-    target_uid = str(n_user['id'])
-    st.subheader(f"{n_user['name']} さんの進捗詳細")
-
-    p_path = os.path.join(USERS_DIR, target_uid, "my_progress.csv")
-
-    if not os.path.exists(p_path) or not os.path.exists(TASK_CSV):
-        st.info("データが見つかりません。")
-        return
-
-    df_user_p = pd.read_csv(p_path, encoding="utf_8_sig")
-    df_tasks_master = pd.read_csv(TASK_CSV, encoding="utf_8_sig")
-
-    categories = ["調剤室業務", "注射室業務", "DI室", "製剤室", "ミキシング", "麻薬"]
-    tabs = st.tabs(categories)
-
-    for idx, cat_name in enumerate(categories):
-        with tabs[idx]:
-            m_sub = df_tasks_master[df_tasks_master['カテゴリ'] == cat_name]
-            if m_sub.empty:
-                st.caption("対象項目がありません。")
-                continue
-
-            merged = pd.merge(
-                m_sub[['項目']],
-                df_user_p[df_user_p['カテゴリ'] == cat_name][['項目', '習得度']],
-                on='項目',
-                how='left'
-            )
-            merged['習得度'] = merged['習得度'].fillna(1).infer_objects().astype(int)
-
-            # 評価ラベルへのマッピング（表示用）
-            level_map = {1: "1: 未経験", 2: "2: 見学済", 3: "3: 実施（指導有）", 4: "4: 実施（見守り）", 5: "5: 独り立ち"}
-            merged['習得度ステータス'] = merged['習得度'].map(level_map)
-
-            # 修正不可の閲覧専用テーブルで表示
-            st.dataframe(
-                merged[['項目', '習得度ステータス']],
-                column_config={
-                    "項目": st.column_config.TextColumn("チェック項目"),
-                    "習得度ステータス": st.column_config.TextColumn("現在の習得レベル")
-                },
-                hide_index=True,
-                width='stretch'
-            )
-
-
-def show_main_menu():
-    """メイン画面（新人薬剤師全員の育成進捗一覧表示版）"""
-    user = st.session_state['user']
-    u_id = user.get('id', 'default_user')
-    role = user.get('role', '一般')
-
-    # 最新のステータスを計算
-    level, exp, points = calculate_user_stats(u_id)
-
-    # --- 1. コンパクト・ヘッダー ---
-    st.markdown("<div class='header-box'>", unsafe_allow_html=True)
-    h_col1, h_col2, h_col3, h_col4 = st.columns([1.5, 1.2, 0.8, 2.5])
-
-    with h_col1:
-        badge_icon = "🎓" if role == "教育係" else "🔰"
-        st.markdown(
-            f"<div class='user-info'>{badge_icon} {user['name']} <span class='level-label'>Lv.{int(level)}</span></div>",
-            unsafe_allow_html=True
-        )
-
-    with h_col2:
-        st.progress(exp / 1000)
-        st.caption(f"EXP: {exp}/1000")
-
-    with h_col3:
-        st.markdown(
-            f"<div style='margin-top:5px;'><span class='point-label'>🪙 {int(points)}</span></div>",
-            unsafe_allow_html=True
-        )
-
-    with h_col4:
-        st.markdown('<div class="compact-btn-container">', unsafe_allow_html=True)
-        btn_count = 4 if role == "教育係" else 3
-        inner_cols = st.columns(btn_count)
-
-        col_idx = 0
-        if role == "教育係":
-            with inner_cols[col_idx]:
-                if st.button("👥 プリセプター用メニュー", key="h_mentor", width='stretch'):
-                    st.session_state['page'] = 'mentor_dashboard'
-                    st.rerun()
-            col_idx += 1
-
-        with inner_cols[col_idx]:
-            if st.button("🔍 検索", key="search", type="secondary", width='stretch'):
-                st.session_state['page'] = 'search'
-                st.rerun()
-        col_idx += 1
-
-        with inner_cols[col_idx]:
-            if st.button("📊 履歴", key="h_history", type="secondary", width='stretch'):
-                st.session_state['page'] = 'review'
-                st.rerun()
-        col_idx += 1
-
-        with inner_cols[col_idx]:
-            if st.button("🚪 終了", key="h_logout", type="secondary", width='stretch'):
-                st.session_state.clear()
-                st.rerun()
-        st.markdown('</div>', unsafe_allow_html=True)
-
-    # --- 2. 新人薬剤師全員の進捗状況一覧表示 ---
-    if not os.path.exists(LOGIN_CSV):
-        st.warning(f"⚠️ ファイルが見つかりません: {LOGIN_CSV}")
-    elif not os.path.exists(TASK_CSV):
-        st.warning(f"⚠️ ファイルが見つかりません: {TASK_CSV}")
-    else:
-        df_users = pd.read_csv(LOGIN_CSV, encoding="utf_8_sig")
-
-        # ロール判断（「新人」が含まれるユーザーを抽出）
-        newcomers = df_users[df_users['role'].astype(str).str.contains("新人")]
-
-        if newcomers.empty:
-            st.info("ℹ️ login_data.csv 内に role が『新人』『新人薬剤師』となっているユーザーが見つかりません。")
-        else:
-            df_tasks_master = pd.read_csv(TASK_CSV, encoding="utf_8_sig")
-            summary_list = []
-
-            for _, n_user in newcomers.iterrows():
-                target_uid = str(n_user['id'])
-                p_path = os.path.join(USERS_DIR, target_uid, "my_progress.csv")
-
-                row_data = {"新人氏名": n_user['name']}
-
-                df_user_p = pd.read_csv(p_path, encoding="utf_8_sig") if os.path.exists(p_path) else pd.DataFrame(
-                    columns=['カテゴリ', '項目', '習得度']
-                )
-
-                for cat_name in ["調剤室業務", "注射室業務", "DI室", "製剤室", "ミキシング", "麻薬"]:
-                    m_sub = df_tasks_master[df_tasks_master['カテゴリ'] == cat_name]
-                    total_items = len(m_sub)
-
-                    if total_items > 0:
-                        merged = pd.merge(
-                            m_sub[['項目']],
-                            df_user_p[df_user_p['カテゴリ'] == cat_name][['項目', '習得度']],
-                            on='項目',
-                            how='left'
-                        )
-                        merged['習得度'] = merged['習得度'].fillna(1).infer_objects().astype(int)
-
-                        current_sum = merged['習得度'].sum()
-                        perc = int(((current_sum - total_items) / (total_items * 4)) * 100)
-                        row_data[f"{cat_name} 進捗"] = max(0, min(100, perc))
-                    else:
-                        row_data[f"{cat_name} 進捗"] = 0
-
-                summary_list.append(row_data)
-
-            if summary_list:
-                df_summary = pd.DataFrame(summary_list)
-                with st.container(border=True):
-                    st.markdown(
-                        "##### 📈 新人薬剤師育成進捗一覧 <span style='font-size: 0.8rem; color: #64748b;'>(※行をクリックすると詳細を確認できます)</span>",
-                        unsafe_allow_html=True)
-
-                    # 選択可能なデータフレームとして配置
-                    event = st.dataframe(
-                        df_summary,
-                        column_config={
-                            "新人氏名": st.column_config.TextColumn("氏名"),
-                            "調剤室業務 進捗": st.column_config.ProgressColumn("調剤室", format="%d%%", min_value=0,
-                                                                               max_value=100),
-                            "注射室業務 進捗": st.column_config.ProgressColumn("注射室", format="%d%%", min_value=0,
-                                                                               max_value=100),
-                            "DI室 進捗": st.column_config.ProgressColumn("DI室", format="%d%%", min_value=0,
-                                                                         max_value=100),
-                            "製剤室 進捗": st.column_config.ProgressColumn("製剤室", format="%d%%", min_value=0,
-                                                                           max_value=100),
-                            "ミキシング 進捗": st.column_config.ProgressColumn("ミキシング", format="%d%%", min_value=0,
-                                                                               max_value=100),
-                            "麻薬 進捗": st.column_config.ProgressColumn("麻薬", format="%d%%", min_value=0,
-                                                                         max_value=100),
-                        },
-                        hide_index=True,
-                        width='stretch',
-                        on_select="rerun",
-                        selection_mode="single-row"
-                    )
-
-                    # 行が選択された場合にダイアログを開く
-                    if event and event.selection and event.selection.get("rows"):
-                        selected_idx = event.selection["rows"][0]
-                        selected_user = newcomers.iloc[selected_idx]
-                        show_user_progress_detail(selected_user)
-
-    # --- 3. メインメニュー（カード） ---
-    st.markdown(
-        "<h3 style='text-align: center; margin-top: 20px; margin-bottom: 25px; color: #475569;'>MENU</h3>",
-        unsafe_allow_html=True
-    )
-
-    m_col1, m_col2, m_col3 = st.columns(3)
-
-    menu_items = [
-        {"title": "📔 おまとめノート", "id": "diary", "col": m_col1},
-        {"title": "📊 チェックリスト", "id": "checklist", "col": m_col2},
-        {"title": "📝 問題演習", "id": "quiz", "col": m_col3},
-        {"title": "❓ 掲示板", "id": "board", "col": m_col1},
-        {"title": "💻 シミュレーション", "id": "simulation", "col": m_col2},
-        {"title": "📚 資料ライブラリ", "id": "study", "col": m_col3},
-        {"title": "⚙ マスター管理", "id": "master_editor", "col": m_col2}
-    ]
-
-    for item in menu_items:
-        with item['col']:
-            if st.button(item['title'], key=f"menu_{item['id']}", width='stretch'):
-                st.session_state['page'] = item['id']
-                if item['id'] == "master_editor":
-                    st.session_state.master_mode = "list"
-                st.rerun()
 # ==========================================
 #　おまとめノート
 # ==========================================
@@ -993,7 +975,7 @@ def show_progress_page():
 
     # タスクデータの読み込み
     if os.path.exists(TASK_CSV):
-        df_tasks = pd.read_csv(TASK_CSV, encoding="utf_8_sig")
+        df_tasks = read_master_csv(TASK_CSV, encoding="utf_8_sig")
         relevant_tasks = df_tasks[df_tasks["カテゴリ"] == name]["項目"].tolist()
     else:
         st.error("タスクリスト(task_list.csv)が見つかりません。")
@@ -1154,28 +1136,20 @@ def render_user_role_editor():
     col_save, col_cancel = st.columns([1, 1])
 
     with col_save:
-        if st.button("💾 変更を保存して同期", type="primary", use_container_width=True):
+        if st.button("💾 変更をローカルに保存", type="primary", use_container_width=True):
             try:
                 # --- ① ローカルCSVに上書き保存 ---
                 # UI上で非表示にしている password 列もデータフレームには残っているので保持されます
                 edited_df.to_csv(LOGIN_CSV, index=False, encoding="utf_8_sig")
 
-                # --- ② GitHub同期を有効化（register_userのロジックを適用） ---
-                # ここで外部関数の github_sync_engine を呼び出し、サーバーへ反映させます
-                success = github_sync_engine(LOGIN_CSV, mode="upload")
+                # login_data.csvには旧形式の平文パスワードが含まれるため、GitHubには送信しない。
+                st.success("ユーザー権限をローカルに保存しました。認証名簿はセキュリティ移行が完了するまでGitHub同期しません。")
 
-                if success:
-                    st.success("ユーザー権限を更新し、GitHubと同期しました！")
-                    st.balloons()
-
-                    # 自身の権限を変更した場合、現在のセッション情報も即時更新してメニューに反映させる
-                    current_user_id = st.session_state['user'].get('id')
-                    # ID列を文字列として比較して、該当する行のroleを取得
-                    new_role_val = edited_df.loc[edited_df['id'].astype(str) == str(current_user_id), 'role'].values
-                    if len(new_role_val) > 0:
-                        st.session_state['user']['role'] = new_role_val[0]
-                else:
-                    st.warning("ローカルへの保存は完了しましたが、GitHubとの同期に失敗しました。通信環境を確認してください。")
+                # 自身の権限を変更した場合、現在のセッション情報も即時更新してメニューに反映させる
+                current_user_id = st.session_state['user'].get('id')
+                new_role_val = edited_df.loc[edited_df['id'].astype(str) == str(current_user_id), 'role'].values
+                if len(new_role_val) > 0:
+                    st.session_state['user']['role'] = new_role_val[0]
 
             except Exception as e:
                 st.error(f"保存または同期中にエラーが発生しました: {e}")
@@ -1194,7 +1168,7 @@ def render_dashboard_view():
 
     df_users = pd.read_csv(LOGIN_CSV, encoding="utf_8_sig")
     newcomers = df_users[df_users['role'].isin(["新人薬剤師", "新人"])]
-    df_tasks_master = pd.read_csv(TASK_CSV, encoding="utf_8_sig")
+    df_tasks_master = read_master_csv(TASK_CSV, encoding="utf_8_sig")
 
     summary_list = []
     for _, user in newcomers.iterrows():
@@ -1324,7 +1298,7 @@ def render_individual_detail(user, df_tasks_master):
             st.error("問題マスターが見つかりません。")
         else:
             # 1. マスターから「内規」だけを抽出
-            df_q_rules = pd.read_csv(QUESTIONS_CSV, encoding="utf_8_sig")
+            df_q_rules = read_master_csv(QUESTIONS_CSV, encoding="utf_8_sig")
             df_q_rules = df_q_rules[df_q_rules["大項目"] == "内規"].copy()
 
             # 2. 個人の成績を辞書化 (最新の判定・回答を保持)
@@ -1415,7 +1389,7 @@ def render_matrix_view():
 
     df_users = pd.read_csv(LOGIN_CSV, encoding="utf_8_sig")
     newcomers = df_users[df_users['role'].isin(["新人薬剤師", "新人"])]
-    df_tasks = pd.read_csv(TASK_CSV, encoding="utf_8_sig")
+    df_tasks = read_master_csv(TASK_CSV, encoding="utf_8_sig")
 
     selected_names = st.multiselect("表示する新人を選択", newcomers['name'].tolist(), default=newcomers['name'].tolist())
 
@@ -1639,7 +1613,7 @@ def render_questions_form_editor():
 
     # データ読み込み
     if os.path.exists(QUESTIONS_CSV):
-        df_q = pd.read_csv(QUESTIONS_CSV, encoding="utf_8_sig").fillna("")
+        df_q = read_master_csv(QUESTIONS_CSV, encoding="utf_8_sig").fillna("")
     else:
         df_q = pd.DataFrame(
             columns=["大項目", "小項目", "形式", "レベル", "問題文", "解答", "解説", "資料タイトル", "作成者"])
@@ -1789,7 +1763,7 @@ def render_questions_form_editor():
 
         if ref_mode == "既存のライブラリから選択":
             if os.path.exists(LIB_CSV):
-                df_lib = pd.read_csv(LIB_CSV, encoding="utf_8_sig").fillna("")
+                df_lib = read_master_csv(LIB_CSV, encoding="utf_8_sig").fillna("")
 
                 st.info("💡 初期設定で現在の小カテゴリが選択されています。必要に応じて変更してください。")
                 col_lib_f1, col_lib_f2 = st.columns(2)
@@ -1878,7 +1852,7 @@ def render_questions_form_editor():
 
                 # --- A. 資料ライブラリへの追加 (URL登録のみ) ---
                 if ref_mode == "新しく資料を登録" and final_ref_title:
-                    df_lib_all = pd.read_csv(LIB_CSV, encoding="utf_8_sig") if os.path.exists(
+                    df_lib_all = read_master_csv(LIB_CSV, encoding="utf_8_sig") if os.path.exists(
                         LIB_CSV) else pd.DataFrame(
                         columns=["大カテゴリー", "小カテゴリー", "タイトル", "タイプ", "ファイル名", "URL", "登録者",
                                  "登録日"])
@@ -2075,6 +2049,8 @@ def run_quiz(category, mode="normal"):
     クイズを開始するためのセッション状態をセットアップする関数
     """
     st.session_state.quiz_started = True
+    st.session_state.quiz_finished = False
+    st.session_state.questions = []
     st.session_state.current_index = 0
     st.session_state.correct_count = 0
     st.session_state.test_target = category
@@ -2104,9 +2080,13 @@ def show_test_settings_dialog(category_name):
 
         # クイズ開始フラグを立てる
         st.session_state.quiz_started = True
+        st.session_state.questions = []
         st.session_state.current_index = 0
         st.session_state.correct_count = 0
         st.session_state.quiz_finished = False
+        st.session_state.show_feedback = False
+        st.session_state.show_self_check = False
+        st.session_state.test_recorded = False
 
         # 画面をリロードして engine を起動
         st.rerun()
@@ -2274,9 +2254,11 @@ def setup_quiz_data():
     mode = st.session_state.get('quiz_mode', 'normal')
 
     if mode == "test":
-        # 【テストモード】完全ランダム
-        selected_questions = random.sample(all_q, min(len(all_q), 10))
-        print("🎲 モード: テスト (完全ランダム)")
+        # 【テストモード】設定された問題数で完全ランダム出題
+        requested_count = int(st.session_state.get("num_questions", 10))
+        requested_count = max(1, requested_count)
+        selected_questions = random.sample(all_q, min(len(all_q), requested_count))
+        print(f"🎲 モード: テスト (完全ランダム / {len(selected_questions)}問)")
     else:
         # 【通常モード】未出題(0) > 不正解(1) > 正解(2) の優先順
         u_id = st.session_state['user'].get('id', 'guest')
@@ -2623,7 +2605,7 @@ def show_review_page():
         if not os.path.exists(QUESTIONS_CSV):
             st.error("問題データが見つかりません。")
         else:
-            df_q = pd.read_csv(QUESTIONS_CSV, encoding="utf_8_sig")
+            df_q = read_master_csv(QUESTIONS_CSV, encoding="utf_8_sig")
             total_questions_count = len(df_q)
 
             display_data = []
@@ -2778,7 +2760,7 @@ def save_message(title, content, status, is_anon, is_public, u_name, u_id, MASTE
         github_sync_engine(path, mode="upload")
 def submit_answer(m_id, ans_text, is_anon, u_name, u_id, MASTER_CSV):  # 回答者ID(u_id)を追加
     """回答を追記し、投稿者と回答者双方の個人ログにも反映させる"""
-    df_master = pd.read_csv(MASTER_CSV, encoding="utf_8_sig")
+    df_master = read_master_csv(MASTER_CSV, encoding="utf_8_sig")
     m_id = str(m_id)
 
     if m_id not in df_master['ID'].astype(str).values:
@@ -2910,7 +2892,7 @@ def show_message_hub():
             st.rerun()
 
     # 7. データの読み込み
-    df = pd.read_csv(MASTER_CSV, encoding="utf_8_sig")
+    df = read_master_csv(MASTER_CSV, encoding="utf_8_sig")
 
     # 8. 権限フィルタリング
     if not is_admin:
@@ -3577,7 +3559,7 @@ def show_regimen_simulation():
     current_dir = os.path.dirname(os.path.abspath(__file__))
     data_dir = os.path.join(current_dir, "assets", "spread_data")
     # 集約型CSVを使用
-    df_cases = pd.read_csv(os.path.join(data_dir, "regimen_cases.csv"))
+    df_cases = read_master_csv(os.path.join(data_dir, "regimen_cases.csv"), encoding="utf-8")
 
     # 患者選択
     patient_names = df_cases['patient_name'].unique().tolist()
@@ -3937,8 +3919,11 @@ def show_tdm_simulation():
                                                              "時刻": st.column_config.SelectboxColumn(options=time_list)
                                                          })
 
-    # グラフ表示
+    # 重い可視化・最適化ライブラリは、TDMグラフを描画するときだけ読み込む
     if st.session_state.calc_ready and not st.session_state.dose_h.empty:
+        import plotly.graph_objects as go
+        from scipy.optimize import minimize
+
         if "VCM" in drug_choice:
             t_plot, sims, base_params = solve_vcm_yasuhara_mc(st.session_state.dose_h, weight, ccr, x_max)
             v_label, v_prior_key = "Vss", "Vss"
@@ -4002,7 +3987,474 @@ def show_tdm_simulation():
 # ==========================================
 # ==========================================
 # ==========================================
+
+
+def apply_pquest_theme():
+    """P-Quest 2.0: responsive, accessible visual system."""
+    st.markdown(r"""
+    <style>
+    @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=Noto+Sans+JP:wght@400;500;600;700;800;900&display=swap');
+    :root {
+      --pq-forest:#123f38; --pq-green:#147d68; --pq-mint:#dff4ed;
+      --pq-ink:#172b2a; --pq-muted:#687b78; --pq-line:#e2ebe8;
+      --pq-bg:#f5f8f7; --pq-card:#ffffff; --pq-orange:#e99a45;
+      --pq-shadow:0 10px 30px rgba(20,55,48,.055);
+    }
+    html, body, [class*="css"] { font-family:Inter,"Noto Sans JP","Yu Gothic UI",sans-serif; }
+    .stApp { background:var(--pq-bg); color:var(--pq-ink); }
+    [data-testid="stHeader"] { background:rgba(245,248,247,.88); backdrop-filter:blur(14px); }
+    [data-testid="stToolbar"] { right:1rem; }
+    .block-container { max-width:1440px; padding:1.4rem clamp(.8rem,2.5vw,2.3rem) 3.5rem; }
+    h1,h2,h3,h4 { color:var(--pq-ink); letter-spacing:-.035em; font-weight:800; }
+    h1 { font-size:clamp(1.75rem,3vw,2.45rem); }
+    h2 { font-size:clamp(1.35rem,2.2vw,1.8rem); }
+    h3 { font-size:1.18rem; }
+    p, label, [data-testid="stCaptionContainer"] { color:var(--pq-muted); }
+    [data-testid="stSidebar"] { background:#fff; border-right:1px solid var(--pq-line); }
+    [data-testid="stSidebar"] > div:first-child { padding-top:1rem; }
+    [data-testid="stVerticalBlockBorderWrapper"] {
+      border:1px solid var(--pq-line)!important; border-radius:18px!important;
+      background:var(--pq-card); box-shadow:var(--pq-shadow);
+    }
+    [data-testid="stMetric"] { background:#fff; border:1px solid var(--pq-line); border-radius:16px; padding:14px 16px; }
+    [data-testid="stMetricLabel"] { color:var(--pq-muted); font-weight:650; }
+    [data-testid="stMetricValue"] { color:var(--pq-forest); font-weight:850; }
+    div.stButton > button, div.stDownloadButton > button, div.stLinkButton > a {
+      border:1px solid #dce7e3; border-radius:12px; min-height:2.85rem;
+      padding:.58rem .9rem; font-weight:700; color:#29433e; background:#fff;
+      transition:transform .16s ease,box-shadow .16s ease,border-color .16s ease;
+    }
+    div.stButton > button:hover, div.stDownloadButton > button:hover, div.stLinkButton > a:hover {
+      border-color:#79b9a8; color:var(--pq-green); transform:translateY(-1px);
+      box-shadow:0 7px 18px rgba(20,125,104,.10);
+    }
+    div.stButton > button[kind="primary"] {
+      color:#fff !important; border-color:#0e6958 !important;
+      background:linear-gradient(135deg,#147d68,#0e6958) !important;
+      box-shadow:0 6px 15px rgba(20,125,104,.17);
+    }
+    div.stButton > button[kind="primary"] *,
+    div.stButton > button[kind="primary"] p,
+    div.stButton > button[kind="primary"] span {
+      color:#fff !important; opacity:1 !important; font-weight:800 !important;
+    }
+    div.stButton > button[kind="primary"]:hover { color:#fff !important; background:#105e50 !important; }
+    .pq-hero, .pq-hero * { color:#fff !important; }
+    .pq-hero .pq-hero-kicker, .pq-hero .pq-hero-sub { color:rgba(255,255,255,.96) !important; }
+    .pq-hero-tag { color:#fff !important; background:rgba(255,255,255,.19); }
+    .pq-stat-card { background:#fff;border:1px solid var(--pq-line);border-radius:16px;padding:14px 16px;min-height:92px; }
+    .pq-stat-label { color:#627873;font-size:.78rem;font-weight:700; }
+    .pq-stat-value { color:#174d43;font-size:clamp(1.25rem,2vw,1.8rem);font-weight:900;line-height:1.25;margin-top:5px;white-space:normal;overflow-wrap:anywhere; }
+    .pq-stat-help { color:#82928d;font-size:.72rem;margin-top:3px; }
+    .pq-dashboard-alert { border-left:4px solid #d99b45;background:#fff8ed;padding:12px 15px;border-radius:10px;color:#704b1b;font-size:.86rem; }
+    div[data-baseweb="input"]>div, div[data-baseweb="select"]>div, textarea {
+      border-radius:11px!important; border-color:#d9e5e1!important; background:#fff!important;
+    }
+    [data-testid="stDataFrame"], [data-testid="stTable"] { border:1px solid var(--pq-line); border-radius:13px; overflow:hidden; }
+    [data-testid="stProgressBar"]>div>div { background:linear-gradient(90deg,#147d68,#68c7a7); border-radius:20px; }
+    [data-testid="stTabs"] button { font-weight:700; }
+    [data-testid="stAlert"] { border-radius:13px; }
+    hr { border-color:var(--pq-line); }
+    .pq-brand { display:flex; align-items:center; gap:10px; padding:8px 4px 16px; }
+    .pq-brand-mark { width:39px;height:39px;display:flex;align-items:center;justify-content:center;
+      border-radius:13px;background:linear-gradient(145deg,#174d43,#159477);color:white;font-size:20px;font-weight:900; }
+    .pq-brand-name { font-size:1.12rem;font-weight:900;color:var(--pq-forest);letter-spacing:-.04em; }
+    .pq-brand-sub { font-size:.68rem;color:#84938f;letter-spacing:.08em;font-weight:700; }
+    .pq-hero {
+      position:relative;overflow:hidden;padding:clamp(23px,3.5vw,40px);
+      border-radius:25px;margin:0 0 22px;color:white;
+      background:radial-gradient(circle at 85% 12%,rgba(255,255,255,.19),transparent 24%),
+      linear-gradient(118deg,#103d36 0%,#126b59 58%,#1a9b79 100%);
+      box-shadow:0 16px 36px rgba(13,75,62,.16);
+    }
+    .pq-hero:after { content:"";position:absolute;width:270px;height:270px;right:-85px;bottom:-175px;
+      border:1px solid rgba(255,255,255,.23);border-radius:50%;
+      box-shadow:0 0 0 28px rgba(255,255,255,.045),0 0 0 58px rgba(255,255,255,.035); }
+    .pq-hero-kicker { color:rgba(255,255,255,.72);font-size:.7rem;font-weight:850;letter-spacing:.19em; }
+    .pq-hero-title { color:white;font-size:clamp(1.8rem,4vw,2.8rem);font-weight:900;letter-spacing:-.055em;margin:.25rem 0 .4rem; }
+    .pq-hero-sub { color:rgba(255,255,255,.84);font-size:.94rem;margin:0;max-width:650px; }
+    .pq-hero-tag { display:inline-block;margin-top:17px;padding:6px 11px;border-radius:999px;
+      background:rgba(255,255,255,.14);border:1px solid rgba(255,255,255,.2);
+      color:#fff;font-size:.76rem;font-weight:750; }
+    .pq-section-head { display:flex;align-items:end;justify-content:space-between;gap:12px;margin:1.65rem 0 .8rem; }
+    .pq-section-kicker { color:var(--pq-green);font-size:.68rem;font-weight:900;letter-spacing:.16em;margin-bottom:3px; }
+    .pq-section-title { color:var(--pq-ink);font-size:1.28rem;font-weight:850;letter-spacing:-.035em;margin:0; }
+    .pq-section-note { color:var(--pq-muted);font-size:.82rem;margin:3px 0 0; }
+    .pq-card-icon { width:43px;height:43px;display:flex;align-items:center;justify-content:center;
+      border-radius:14px;background:#eaf6f1;font-size:21px;margin-bottom:12px; }
+    .pq-card-title { color:var(--pq-ink);font-size:1.03rem;font-weight:850;margin:0 0 5px; }
+    .pq-card-desc { color:var(--pq-muted);font-size:.81rem;line-height:1.6;min-height:2.7em;margin:0 0 12px; }
+    .pq-card-meta { color:#82928d;font-size:.7rem;font-weight:700;letter-spacing:.04em; }
+    .pq-quick { border:1px solid #cfe6dc;border-radius:18px;padding:17px 18px;background:linear-gradient(135deg,#f1faf6,#fff); }
+    .pq-quick-label { color:#16765f;font-size:.7rem;font-weight:900;letter-spacing:.13em; }
+    .pq-quick-title { color:#173d35;font-size:1.15rem;font-weight:850;margin:4px 0; }
+    .pq-quick-text { color:#6a8179;font-size:.82rem;margin:0; }
+    .pq-user-pill { display:inline-flex;align-items:center;gap:7px;padding:7px 11px;border-radius:999px;
+      background:#e9f5f0;color:#155d4e;font-size:.8rem;font-weight:800; }
+    /* Responsive layout: Streamlit columns become comfortable full-width blocks on phones. */
+    [data-testid="stHorizontalBlock"] { gap:clamp(.55rem,1.3vw,1rem); }
+    @media(max-width:900px) {
+      .block-container { padding:.9rem .8rem 2.5rem; }
+      .pq-hero { border-radius:20px; }
+    }
+    @media(max-width:700px) {
+      .block-container { padding:.7rem .65rem 2rem; }
+      [data-testid="stHorizontalBlock"] { flex-wrap:wrap; }
+      [data-testid="column"] { min-width:100%!important;width:100%!important;flex:1 1 100%!important; }
+      div.stButton>button,div.stDownloadButton>button { min-height:3.15rem;font-size:.96rem; }
+      [data-testid="stMetric"] { padding:11px 12px; }
+      .pq-hero { padding:22px 18px;border-radius:17px; }
+      .pq-card-desc { min-height:0; }
+      .pq-section-head { margin-top:1.25rem; }
+    }
+    @media(prefers-reduced-motion:reduce) { * { transition:none!important;animation:none!important; } }
+    </style>
+    """, unsafe_allow_html=True)
+
+
+def render_global_navigation(current_page, is_guest=False, role="一般", user=None):
+    """Simple, consistent navigation for desktop and mobile."""
+    user = user or {}
+    privileged = any(x in str(role) for x in ["管理者", "教育係", "メンター"])
+    nav_groups = [
+        ("ホーム", [("🏠", "ホーム", "main")]),
+        ("学習する", [
+            ("📝", "問題演習", "quiz"),
+            ("📊", "学習履歴・復習", "review"),
+            ("☑️", "実務チェックリスト", "checklist"),
+            ("📔", "おまとめノート", "diary"),
+        ]),
+        ("実践・情報", [
+            ("🧪", "シミュレーション", "simulation"),
+            ("📚", "資料ライブラリ", "study"),
+            ("💬", "掲示板", "board"),
+            ("🔎", "統合検索", "search"),
+        ]),
+    ]
+    if privileged:
+        nav_groups.append(("管理・育成", [
+            ("🎓", "教育ダッシュボード", "mentor_dashboard"),
+            ("⚙️", "マスター管理", "master_editor"),
+        ]))
+    if is_guest:
+        nav_groups = [
+            ("ホーム", [("🏠", "ホーム", "main")]),
+            ("体験する", [("📝", "問題演習", "quiz"), ("🔎", "統合検索", "search")]),
+        ]
+
+    with st.sidebar:
+        st.markdown(
+            "<div class='pq-brand'><div class='pq-brand-mark'>P</div>"
+            "<div><div class='pq-brand-name'>P-QUEST</div>"
+            "<div class='pq-brand-sub'>PHARMACY LEARNING</div></div></div>",
+            unsafe_allow_html=True
+        )
+        st.markdown(
+            f"<div class='pq-user-pill'>👤 {user.get('name','ゲスト')}　"
+            f"{'ゲスト利用' if is_guest else str(role)}</div>",
+            unsafe_allow_html=True
+        )
+        st.divider()
+        for group_name, items in nav_groups:
+            st.caption(group_name)
+            for icon, label, page_id in items:
+                is_active = current_page == page_id or (page_id == "mentor_dashboard" and current_page == "mentor")
+                if st.button(
+                    f"{icon}  {label}" + ("  ·" if is_active else ""),
+                    key=f"pq_nav_{page_id}",
+                    use_container_width=True,
+                    type="primary" if is_active else "secondary"
+                ):
+                    st.session_state["page"] = page_id
+                    if page_id == "master_editor":
+                        st.session_state.master_mode = "list"
+                    if page_id == "main":
+                        st.session_state["sub_page"] = "menu"
+                    st.rerun()
+        st.divider()
+        st.caption("P-Quest · Pharmacy Learning")
+        if st.button("🚪 ログアウト", key="pq_nav_logout", use_container_width=True):
+            st.session_state.clear()
+            st.rerun()
+
+
+def render_home_card(icon, title, description, page_id, tag=""):
+    with st.container(border=True):
+        st.markdown(f"<div class='pq-card-icon'>{icon}</div>", unsafe_allow_html=True)
+        st.markdown(f"<div class='pq-card-title'>{title}</div>", unsafe_allow_html=True)
+        st.markdown(f"<div class='pq-card-desc'>{description}</div>", unsafe_allow_html=True)
+        if tag:
+            st.markdown(f"<div class='pq-card-meta'>{tag}</div>", unsafe_allow_html=True)
+        if st.button("この機能を開く  →", key=f"pq_home_{page_id}", use_container_width=True,
+                     type="primary" if page_id == "quiz" else "secondary"):
+            st.session_state["page"] = page_id
+            if page_id == "master_editor":
+                st.session_state.master_mode = "list"
+            st.rerun()
+
+
+def show_guest_menu():
+    """Guest home: limited, clearly explained experience."""
+    st.markdown(
+        "<section class='pq-hero'><div class='pq-hero-kicker'>WELCOME TO P-QUEST</div>"
+        "<div class='pq-hero-title'>薬剤科の学びを、体験しよう。</div>"
+        "<p class='pq-hero-sub'>問題演習や公開資料を通して、P-Questの学習コンテンツを体験できます。</p>"
+        "<span class='pq-hero-tag'>ゲストモード · 学習履歴は保存されません</span></section>",
+        unsafe_allow_html=True
+    )
+    st.markdown("<div class='pq-section-head'><div><div class='pq-section-kicker'>GUEST WORKSPACE</div>"
+                "<div class='pq-section-title'>体験できるメニュー</div>"
+                "<p class='pq-section-note'>利用できる機能を選んでください。</p></div></div>",
+                unsafe_allow_html=True)
+    cols = st.columns(2)
+    with cols[0]:
+        render_home_card("📝", "問題演習", "薬剤・疾患などの問題に挑戦できます。回答履歴は保存されません。", "quiz", "LEARNING")
+    with cols[1]:
+        render_home_card("🔎", "統合検索", "公開されている問題や資料情報をキーワードで探します。", "search", "SEARCH")
+
+
+
+@st.cache_data(ttl=20, show_spinner=False)
+@st.cache_data(ttl=15, show_spinner=False)
+def _build_newcomer_progress_summary_cached(login_mtime, task_mtime, users_root):
+    """新人進捗の読み取り専用集計を短時間キャッシュする。"""
+    return _build_newcomer_progress_summary_uncached()
+
+
+def _build_newcomer_progress_summary():
+    """CSV更新を検知しながら新人進捗の集計結果を短時間キャッシュする。"""
+    try:
+        login_stat = os.stat(LOGIN_CSV)
+        task_stat = os.stat(TASK_CSV)
+        return _build_newcomer_progress_summary_cached(
+            login_stat.st_mtime_ns, task_stat.st_mtime_ns, USERS_DIR
+        )
+    except OSError:
+        return _build_newcomer_progress_summary_uncached()
+
+
+def _build_newcomer_progress_summary_uncached():
+    """Build a safe, read-only progress summary from the existing CSV structure."""
+    if not os.path.exists(LOGIN_CSV) or not os.path.exists(TASK_CSV):
+        return [], None
+    df_users = pd.read_csv(LOGIN_CSV, encoding="utf_8_sig").fillna("")
+    df_tasks = read_master_csv(TASK_CSV, encoding="utf_8_sig").fillna("")
+    if not {"id", "name", "role"}.issubset(df_users.columns):
+        return [], df_tasks
+    newcomers = df_users[df_users["role"].astype(str).isin(["新人薬剤師", "新人"])].copy()
+    categories = ["調剤室業務", "注射室業務", "DI室", "製剤室", "ミキシング", "麻薬"]
+    summaries = []
+    for _, person in newcomers.iterrows():
+        uid = str(person["id"])
+        progress_path = os.path.join(USERS_DIR, uid, "my_progress.csv")
+        try:
+            user_progress = pd.read_csv(progress_path, encoding="utf_8_sig").fillna("") if os.path.exists(progress_path) else pd.DataFrame(columns=["カテゴリ", "項目", "習得度"])
+        except Exception:
+            user_progress = pd.DataFrame(columns=["カテゴリ", "項目", "習得度"])
+        row = {"新人氏名": str(person["name"]), "ID": uid}
+        category_values = []
+        for category in categories:
+            master_subset = df_tasks[df_tasks.get("カテゴリ", pd.Series(dtype=str)).astype(str) == category]
+            total = len(master_subset)
+            if total == 0:
+                row[f"{category} 進捗"] = 0
+                continue
+            if {"カテゴリ", "項目", "習得度"}.issubset(user_progress.columns):
+                user_subset = user_progress[user_progress["カテゴリ"].astype(str) == category][["項目", "習得度"]]
+            else:
+                user_subset = pd.DataFrame(columns=["項目", "習得度"])
+            merged = pd.merge(master_subset[["項目"]], user_subset, on="項目", how="left")
+            scores = pd.to_numeric(merged["習得度"], errors="coerce").fillna(1).clip(1, 5)
+            percent = int(round(((scores.sum() - total) / (total * 4)) * 100))
+            percent = max(0, min(100, percent))
+            row[f"{category} 進捗"] = percent
+            category_values.extend([percent] * total)
+        row["全体進捗"] = int(round(sum(category_values) / len(category_values))) if category_values else 0
+        summaries.append(row)
+    return summaries, df_tasks
+
+
+def show_mentor_home_dashboard():
+    """Educator-first landing page: newcomer progress is the primary content."""
+    summaries, df_tasks = _build_newcomer_progress_summary()
+    newcomers_count = len(summaries)
+    if summaries:
+        avg_progress = int(round(sum(x["全体進捗"] for x in summaries) / newcomers_count))
+        needs_attention = sum(1 for x in summaries if x["全体進捗"] < 25)
+        max_progress = max(x["全体進捗"] for x in summaries)
+    else:
+        avg_progress, needs_attention, max_progress = 0, 0, 0
+
+    st.markdown(
+        "<section class='pq-hero'>"
+        "<div class='pq-hero-kicker'>EDUCATION WORKSPACE</div>"
+        "<div class='pq-hero-title'>新人育成ダッシュボード</div>"
+        "<p class='pq-hero-sub'>新人薬剤師の習得状況をひと目で確認。支援が必要な領域を早めに見つけましょう。</p>"
+        "<span class='pq-hero-tag'>教育係・管理者向け</span></section>",
+        unsafe_allow_html=True
+    )
+
+    k1, k2, k3 = st.columns(3)
+    stat_items = [
+        ("育成対象者", f"{newcomers_count} 名", "登録されている新人薬剤師"),
+        ("平均進捗率", f"{avg_progress}%", "全カテゴリの習得状況"),
+        ("フォロー候補", f"{needs_attention} 名", "全体進捗25%未満"),
+    ]
+    for col, (label, value, help_text) in zip([k1, k2, k3], stat_items):
+        with col:
+            st.markdown(
+                f"<div class='pq-stat-card'><div class='pq-stat-label'>{label}</div>"
+                f"<div class='pq-stat-value'>{value}</div><div class='pq-stat-help'>{help_text}</div></div>",
+                unsafe_allow_html=True
+            )
+
+    st.markdown(
+        "<div class='pq-section-head'><div><div class='pq-section-kicker'>NEWCOMER OVERVIEW</div>"
+        "<div class='pq-section-title'>新人薬剤師の進行状況</div>"
+        "<p class='pq-section-note'>各カテゴリの進捗を確認し、必要なフォローにつなげます。</p></div></div>",
+        unsafe_allow_html=True
+    )
+
+    if not os.path.exists(LOGIN_CSV) or not os.path.exists(TASK_CSV):
+        st.warning("職員マスターまたは実務項目マスターが見つかりません。")
+        return
+    if not summaries:
+        st.info("新人薬剤師がまだ登録されていません。")
+    else:
+        df_summary = pd.DataFrame(summaries)
+        display_cols = ["新人氏名", "全体進捗", "調剤室業務 進捗", "注射室業務 進捗", "DI室 進捗", "製剤室 進捗", "ミキシング 進捗", "麻薬 進捗"]
+        display_cols = [c for c in display_cols if c in df_summary.columns]
+        st.dataframe(
+            df_summary[display_cols],
+            hide_index=True,
+            use_container_width=True,
+            column_config={
+                "全体進捗": st.column_config.ProgressColumn("全体", format="%d%%", min_value=0, max_value=100),
+                "調剤室業務 進捗": st.column_config.ProgressColumn("調剤室", format="%d%%", min_value=0, max_value=100),
+                "注射室業務 進捗": st.column_config.ProgressColumn("注射室", format="%d%%", min_value=0, max_value=100),
+                "DI室 進捗": st.column_config.ProgressColumn("DI室", format="%d%%", min_value=0, max_value=100),
+                "製剤室 進捗": st.column_config.ProgressColumn("製剤室", format="%d%%", min_value=0, max_value=100),
+                "ミキシング 進捗": st.column_config.ProgressColumn("ミキシング", format="%d%%", min_value=0, max_value=100),
+                "麻薬 進捗": st.column_config.ProgressColumn("麻薬", format="%d%%", min_value=0, max_value=100),
+            }
+        )
+
+        st.markdown("<div class='pq-section-head'><div><div class='pq-section-kicker'>FOLLOW-UP</div>"
+                    "<div class='pq-section-title'>新人ごとの詳細を確認</div></div></div>",
+                    unsafe_allow_html=True)
+        names = [x["新人氏名"] for x in summaries]
+        selected_name = st.selectbox("詳細を確認する新人", names, key="pq_mentor_newcomer_select")
+        selected_person = next(x for x in summaries if x["新人氏名"] == selected_name)
+        detail_cols = st.columns(3)
+        detail_cols[0].metric("全体進捗", f"{selected_person['全体進捗']}%")
+        detail_cols[1].metric("最も進んでいるカテゴリ", f"{max((selected_person.get(c + ' 進捗', 0), c) for c in ['調剤室業務','注射室業務','DI室','製剤室','ミキシング','麻薬'])[1]}")
+        detail_cols[2].metric("要フォロー判定", "確認推奨" if selected_person["全体進捗"] < 25 else "通常確認")
+        if st.button("この新人の詳細記録を開く", type="primary", use_container_width=True, key="pq_open_newcomer_detail"):
+            st.session_state.target_user = selected_person
+            st.session_state.show_detail = True
+            st.session_state["pq_show_newcomer_detail"] = True
+
+        if st.session_state.get("pq_show_newcomer_detail") and st.session_state.get("target_user", {}).get("ID") == selected_person["ID"]:
+            render_individual_detail(selected_person, df_tasks)
+            if st.button("詳細を閉じる", key="pq_close_newcomer_detail"):
+                st.session_state["pq_show_newcomer_detail"] = False
+                st.rerun()
+
+    st.markdown("<div class='pq-section-head'><div><div class='pq-section-kicker'>EDUCATOR TOOLS</div>"
+                "<div class='pq-section-title'>教育・管理メニュー</div></div></div>",
+                unsafe_allow_html=True)
+    a, b, c = st.columns(3)
+    with a:
+        render_home_card("📊", "全員比較マトリックス", "新人同士の習得状況をカテゴリ別に比較します。", "mentor_matrix", "COMPARISON")
+    with b:
+        render_home_card("⚙️", "マスターデータ管理", "問題・実務項目などの教育コンテンツを管理します。", "master_editor", "CONTENT")
+    with c:
+        render_home_card("👤", "ユーザー権限管理", "職員アカウントと役割を確認します。", "mentor_users", "ACCOUNT")
+
+
+def show_main_menu():
+    """Role-aware home: educators land on newcomer progress, staff on learning."""
+    user = st.session_state.get("user", {})
+    u_id = user.get("id", "default_user")
+    role = str(user.get("role", "一般"))
+    name = user.get("name", "職員")
+    is_mentor_staff = any(r in role for r in ["管理者", "教育係", "メンター"])
+
+    # Educators should see the newcomer status immediately, not a learner-focused CTA.
+    if is_mentor_staff:
+        show_mentor_home_dashboard()
+        return
+
+    try:
+        level, exp, points = calculate_user_stats(u_id)
+    except Exception:
+        level, exp, points = 1, 0, 0
+
+    st.markdown(
+        f"<section class='pq-hero'><div class='pq-hero-kicker'>YOUR PHARMACY LEARNING SPACE</div>"
+        f"<div class='pq-hero-title'>おかえりなさい、{name} さん</div>"
+        f"<p class='pq-hero-sub'>今日の小さな学びを、明日の確かな実践力へ。</p>"
+        f"<span class='pq-hero-tag'>P-QUEST · 薬剤科 学習プラットフォーム</span></section>",
+        unsafe_allow_html=True
+    )
+
+    stat_cols = st.columns(3)
+    remaining_exp = max(0, 1000 - int(exp))
+    stat_cards = [
+        ("現在のレベル", f"Lv. {int(level)}", "現在の到達レベル"),
+        ("次のレベルまで", f"あと {remaining_exp} EXP", f"現在 {int(exp)} / 1,000 EXP"),
+        ("獲得ポイント", f"{int(points)} pt", "これまでの累計"),
+    ]
+    for col, (label, value, help_text) in zip(stat_cols, stat_cards):
+        with col:
+            st.markdown(
+                f"<div class='pq-stat-card'><div class='pq-stat-label'>{label}</div>"
+                f"<div class='pq-stat-value'>{value}</div><div class='pq-stat-help'>{help_text}</div></div>",
+                unsafe_allow_html=True
+            )
+
+    st.markdown("<div class='pq-quick'><div class='pq-quick-label'>START HERE · まずはここから</div>"
+                "<div class='pq-quick-title'>今日の学習を始めましょう</div>"
+                "<p class='pq-quick-text'>問題演習から始めると、苦手分野や復習したい内容を見つけやすくなります。</p></div>",
+                unsafe_allow_html=True)
+    if st.button("📝  問題演習を始める", key="pq_start_learning", type="primary", use_container_width=True):
+        st.session_state["page"] = "quiz"
+        st.rerun()
+
+    st.markdown("<div class='pq-section-head'><div><div class='pq-section-kicker'>LEARN & GROW</div>"
+                "<div class='pq-section-title'>学習メニュー</div>"
+                "<p class='pq-section-note'>目的に合わせて、使いたい機能を選んでください。</p></div></div>",
+                unsafe_allow_html=True)
+    learn_cols = st.columns(3)
+    learn_items = [
+        ("📊", "学習履歴・復習", "これまでの回答や正答率を確認し、間違えた問題を復習します。", "review", "REVIEW"),
+        ("☑️", "実務チェックリスト", "日々の業務スキルを記録し、習得状況を確認します。", "checklist", "SKILL CHECK"),
+        ("📔", "おまとめノート", "学んだことや気づきを記録し、指導者のコメントを確認します。", "diary", "MY NOTE"),
+    ]
+    for i, item in enumerate(learn_items):
+        with learn_cols[i]:
+            render_home_card(*item)
+
+    st.markdown("<div class='pq-section-head'><div><div class='pq-section-kicker'>PRACTICE & DISCOVER</div>"
+                "<div class='pq-section-title'>実践・情報メニュー</div>"
+                "<p class='pq-section-note'>実際の業務を想定した練習や、必要な資料の検索に使えます。</p></div></div>",
+                unsafe_allow_html=True)
+    practice_cols = st.columns(3)
+    practice_items = [
+        ("🧪", "シミュレーション", "持参薬鑑別・レジメン監査・TDMの練習を行います。", "simulation", "PRACTICE"),
+        ("📚", "資料ライブラリ", "マニュアルや院内資料など、学習に必要な情報を確認します。", "study", "LIBRARY"),
+        ("💬", "掲示板", "質問や相談を投稿し、職員同士で知識を共有します。", "board", "COMMUNITY"),
+    ]
+    for i, item in enumerate(practice_items):
+        with practice_cols[i]:
+            render_home_card(*item)
+    extra_cols = st.columns(3)
+    with extra_cols[0]:
+        render_home_card("🔎", "統合検索", "問題・資料・掲示板などからキーワードで探します。", "search", "SEARCH")
+
+
 def main():
+    apply_pquest_theme()
     # --- 1. 状態の初期化 --- (省略なし)
     if 'user' not in st.session_state:
         st.session_state['user'] = {'name': 'ゲスト', 'id': 'guest'}
@@ -4038,25 +4490,19 @@ def main():
                 sync_all_assets_recursive(u_id, mode="download")
                 status.update(label="✅ 同期完了", state="complete")
             st.session_state['github_loaded'] = True
-            st.rerun()
 
     # --- 3. 共通ナビゲーション ---
     current_page = st.session_state['page']
     u_role = str(st.session_state.get('user', {}).get('role', '一般'))
     is_mentor_staff = any(r in u_role for r in ["管理者", "教育係", "メンター"])
 
-    # サイドバーの共通クリーンアップ処理
-    if current_page != 'main':
-        with st.sidebar:
-            st.markdown("---")
-            if st.button("🏠 メインメニューへ", use_container_width=True):
-                st.session_state['page'] = 'main'
-                # 各種フラグのリセット
-                st.session_state['sub_page'] = 'menu'
-                st.session_state.forum_view = "list"
-                if "adding_material" in st.session_state: st.session_state.adding_material = False
-                if "selected_material_idx" in st.session_state: st.session_state.selected_material_idx = None
-                st.rerun()
+    # 全画面共通のナビゲーション
+    render_global_navigation(
+        current_page=current_page,
+        is_guest=st.session_state.get("is_guest", False),
+        role=u_role,
+        user=st.session_state.get("user", {})
+    )
 
     # --- 4. ページ分岐ロジック ---
     if current_page == 'main':
@@ -4106,9 +4552,15 @@ def main():
     elif current_page == 'search':
         show_search_page()
 
-    elif current_page in ['mentor', 'mentor_dashboard']:
+
+    elif current_page in ['mentor', 'mentor_dashboard', 'mentor_matrix', 'mentor_users']:
         if is_mentor_staff:
-            show_mentor_page()
+            if current_page == 'mentor_matrix':
+                render_matrix_view()
+            elif current_page == 'mentor_users':
+                render_user_role_editor()
+            else:
+                show_mentor_page()
         else:
             st.error("アクセス権限がありません。")
 
