@@ -692,6 +692,121 @@ def show_signup_page():
         if st.button("ログイン画面へ戻る"):
             st.session_state['is_staff_confirmed'] = False
             st.rerun()
+def checklist_exp_ledger_path(u_id):
+    return os.path.join(USERS_DIR, str(u_id), "my_checklist_exp.csv")
+
+
+def update_checklist_exp(u_id, category, new_scores, previous_scores):
+    """
+    チェックリストの習得度が過去最高を更新した分だけEXPを付与する。
+    1段階の上昇につき10 EXP。既存データは初回移行時に基準値として扱い、
+    過去の達成分を遡って付与しない。
+    """
+    if not u_id or str(u_id) == "guest":
+        return 0
+
+    ledger_path = checklist_exp_ledger_path(u_id)
+    os.makedirs(os.path.dirname(ledger_path), exist_ok=True)
+    columns = ["カテゴリ", "項目", "最高習得度", "獲得EXP", "更新日時"]
+
+    if os.path.exists(ledger_path):
+        try:
+            ledger = pd.read_csv(ledger_path, encoding="utf_8_sig").fillna("")
+        except Exception:
+            ledger = pd.DataFrame(columns=columns)
+    else:
+        # 既存の全カテゴリの習得度を初期基準にし、導入前の進捗への遡及付与を防ぐ。
+        # 現在開いているカテゴリ以外も先に台帳化して、別カテゴリの初回保存で
+        # 過去の進捗にEXPが付いてしまうことを防止する。
+        initial_rows = []
+        progress_path = os.path.join(USERS_DIR, str(u_id), "my_progress.csv")
+        if os.path.exists(progress_path):
+            try:
+                df_progress = pd.read_csv(progress_path, encoding="utf_8_sig").fillna("")
+                if {"カテゴリ", "項目", "習得度"}.issubset(df_progress.columns):
+                    for _, row in df_progress.iterrows():
+                        try:
+                            best = max(1, min(5, int(float(row["習得度"]))))
+                        except (TypeError, ValueError):
+                            best = 1
+                        initial_rows.append([str(row["カテゴリ"]), str(row["項目"]), best, 0,
+                                             datetime.datetime.now().isoformat(timespec="seconds")])
+            except Exception as e:
+                print(f"既存チェックリスト読み込みエラー: {e}")
+        # CSVにまだ保存されていない現在画面の項目も初期基準に含める。
+        known = {(r[0], r[1]) for r in initial_rows}
+        for item, score in (previous_scores or {}).items():
+            if (str(category), str(item)) in known:
+                continue
+            try:
+                best = max(1, min(5, int(float(score))))
+            except (TypeError, ValueError):
+                best = 1
+            initial_rows.append([category, str(item), best, 0, datetime.datetime.now().isoformat(timespec="seconds")])
+        ledger = pd.DataFrame(initial_rows, columns=columns)
+
+    for col in columns:
+        if col not in ledger.columns:
+            ledger[col] = 0 if col in ["最高習得度", "獲得EXP"] else ""
+
+    # 旧版の台帳が既に存在する場合も、台帳にない既存進捗をゼロEXPの基準値として補完。
+    progress_path = os.path.join(USERS_DIR, str(u_id), "my_progress.csv")
+    if os.path.exists(progress_path):
+        try:
+            df_progress = pd.read_csv(progress_path, encoding="utf_8_sig").fillna("")
+            if {"カテゴリ", "項目", "習得度"}.issubset(df_progress.columns):
+                known_pairs = set(zip(ledger["カテゴリ"].astype(str), ledger["項目"].astype(str)))
+                for _, row in df_progress.iterrows():
+                    pair = (str(row["カテゴリ"]), str(row["項目"]))
+                    if pair in known_pairs:
+                        continue
+                    try:
+                        baseline = max(1, min(5, int(float(row["習得度"]))))
+                    except (TypeError, ValueError):
+                        baseline = 1
+                    ledger.loc[len(ledger)] = [pair[0], pair[1], baseline, 0,
+                                               datetime.datetime.now().isoformat(timespec="seconds")]
+                    known_pairs.add(pair)
+        except Exception as e:
+            print(f"既存進捗のEXP台帳補完エラー: {e}")
+
+    earned_total = 0
+    now_text = datetime.datetime.now().isoformat(timespec="seconds")
+
+    for item, raw_score in new_scores.items():
+        try:
+            new_score = max(1, min(5, int(float(raw_score))))
+        except (TypeError, ValueError):
+            continue
+
+        mask = (ledger["カテゴリ"].astype(str) == str(category)) & (ledger["項目"].astype(str) == str(item))
+        if mask.any():
+            idx = ledger.index[mask][0]
+            try:
+                best_score = int(float(ledger.at[idx, "最高習得度"]))
+            except (TypeError, ValueError):
+                best_score = 1
+            try:
+                old_exp = int(float(ledger.at[idx, "獲得EXP"]))
+            except (TypeError, ValueError):
+                old_exp = 0
+            increase = max(0, new_score - best_score)
+            gained = increase * 10
+            if increase:
+                ledger.at[idx, "最高習得度"] = new_score
+                ledger.at[idx, "獲得EXP"] = old_exp + gained
+                ledger.at[idx, "更新日時"] = now_text
+                earned_total += gained
+        else:
+            # 初めて保存される項目は未経験(1)を基準にする。
+            gained = max(0, new_score - 1) * 10
+            ledger.loc[len(ledger)] = [category, str(item), new_score, gained, now_text]
+            earned_total += gained
+
+    ledger[columns].to_csv(ledger_path, index=False, encoding="utf_8_sig")
+    return earned_total
+
+
 def calculate_user_stats(u_id):
     """my_all_results.csv を読み込み、難易度別に経験値、レベル、ポイントを算出する"""
     results_path = f"assets/users/{u_id}/my_all_results.csv"
@@ -700,8 +815,7 @@ def calculate_user_stats(u_id):
     total_exp = 0
     total_points = 0
 
-    if not os.path.exists(results_path):
-        return 1, 0, 0
+    # クイズ履歴がまだなくても、チェックリストEXPは必ず集計する。
 
     # 1. 難易度(レベル)のマスターデータを作成 {問題文: レベル}
     q_level_map = {}
@@ -715,30 +829,41 @@ def calculate_user_stats(u_id):
             print(f"質問マスタ読み込みエラー: {e}")
 
     # 2. 履歴を走査して計算
-    try:
-        with open(results_path, mode="r", encoding="utf_8_sig") as f:
-            reader = csv.DictReader(f)
-            for row in reader:
-                q_text = row.get("問題文", "").strip()
-                result = row.get("判定", "").strip()
-                lvl_str = q_level_map.get(q_text, "★")  # デフォルトは星1
+    if os.path.exists(results_path):
+        try:
+            with open(results_path, mode="r", encoding="utf_8_sig") as f:
+                reader = csv.DictReader(f)
+                for row in reader:
+                    q_text = row.get("問題文", "").strip()
+                    result = row.get("判定", "").strip()
+                    lvl_str = q_level_map.get(q_text, "★")  # デフォルトは星1
 
-                # 難易度ごとの倍率設定
-                multiplier = 1.0
-                if lvl_str == "★★":
-                    multiplier = 1.5
-                elif lvl_str == "★★★":
-                    multiplier = 2.0
-                elif lvl_str == "★★★★":
-                    multiplier = 3.0
+                    # 難易度ごとの倍率設定
+                    multiplier = 1.0
+                    if lvl_str == "★★":
+                        multiplier = 1.5
+                    elif lvl_str == "★★★":
+                        multiplier = 2.0
+                    elif lvl_str == "★★★★":
+                        multiplier = 3.0
 
-                if result == "正解":
-                    total_exp += int(100 * multiplier)
-                    total_points += int(10 * multiplier)
-                elif result == "不正解":
-                    total_exp += int(20 * multiplier)
-    except Exception as e:
-        print(f"Stats計算エラー: {e}")
+                    if result == "正解":
+                        total_exp += int(100 * multiplier)
+                        total_points += int(10 * multiplier)
+                    elif result == "不正解":
+                        total_exp += int(20 * multiplier)
+        except Exception as e:
+            print(f"Stats計算エラー: {e}")
+
+    # チェックリストの習得度上昇で獲得した累積EXPを加算
+    checklist_ledger = checklist_exp_ledger_path(u_id)
+    if os.path.exists(checklist_ledger):
+        try:
+            df_checklist_exp = pd.read_csv(checklist_ledger, encoding="utf_8_sig")
+            if "獲得EXP" in df_checklist_exp.columns:
+                total_exp += int(pd.to_numeric(df_checklist_exp["獲得EXP"], errors="coerce").fillna(0).sum())
+        except Exception as e:
+            print(f"チェックリストEXP読み込みエラー: {e}")
 
     level = 1 + (total_exp // 1000)
     current_exp = total_exp % 1000
@@ -1006,7 +1131,48 @@ def show_progress_page():
     else:
         st.info("該当する項目がありません。")
 
-    # --- サイドバーへの配置（保存・戻る） ---
+    # --- スマホでも常に見える保存・戻る操作 ---
+    action_col1, action_col2 = st.columns([2, 1])
+    with action_col1:
+        save_progress_clicked = st.button("💾 進捗を保存", type="primary", use_container_width=True, key="main_save_progress_btn")
+    with action_col2:
+        back_progress_clicked = st.button("← 戻る", use_container_width=True, key="main_back_progress_btn")
+
+    if back_progress_clicked:
+        st.session_state['page'] = 'checklist'
+        st.rerun()
+
+    if save_progress_clicked:
+        new_rows = []
+        if os.path.exists(PROG_PATH):
+            try:
+                df_old = pd.read_csv(PROG_PATH, encoding="utf_8_sig")
+                new_rows = df_old[df_old["カテゴリ"] != name][HEADER].values.tolist()
+            except Exception:
+                pass
+        for task, score in zip(relevant_tasks, scores):
+            new_rows.append([name, task, score])
+        old_level, _, _ = calculate_user_stats(u_id)
+        new_score_map = {task: score for task, score in zip(relevant_tasks, scores)}
+        gained_exp = update_checklist_exp(u_id=u_id, category=name, new_scores=new_score_map, previous_scores=current_progress)
+        df_save = pd.DataFrame(new_rows, columns=HEADER)
+        os.makedirs(os.path.dirname(PROG_PATH), exist_ok=True)
+        df_save.to_csv(PROG_PATH, index=False, encoding="utf_8_sig")
+        success = github_sync_engine(PROG_PATH, mode="upload")
+        new_level, _, _ = calculate_user_stats(u_id)
+        if gained_exp > 0:
+            st.session_state["home_exp_event"] = {
+                "gained_exp": int(gained_exp), "old_level": int(old_level),
+                "new_level": int(new_level), "source": "checklist"
+            }
+        if success:
+            st.success("進捗を保存し、GitHubに同期しました！")
+        else:
+            st.warning("進捗とEXPはPCに保存しました（GitHub同期は未完了）。")
+        st.session_state["page"] = "main"
+        st.rerun()
+
+    # --- デスクトップ用サイドバーにも従来操作を残す ---
     with st.sidebar:
         st.markdown("---")
         # 1. 保存ボタン
@@ -1027,21 +1193,40 @@ def show_progress_page():
             for task, score in zip(relevant_tasks, scores):
                 new_rows.append([name, task, score])
 
+            # 保存前のレベルを記録し、今回の習得度上昇分だけEXPを加算
+            old_level, _, _ = calculate_user_stats(u_id)
+            new_score_map = {task: score for task, score in zip(relevant_tasks, scores)}
+            gained_exp = update_checklist_exp(
+                u_id=u_id,
+                category=name,
+                new_scores=new_score_map,
+                previous_scores=current_progress
+            )
+
             # 保存用データフレーム作成
             df_save = pd.DataFrame(new_rows, columns=HEADER)
             os.makedirs(os.path.dirname(PROG_PATH), exist_ok=True)
             df_save.to_csv(PROG_PATH, index=False, encoding="utf_8_sig")
 
-            # GitHub同期を実行
+            # GitHub同期（同期に失敗してもローカルのEXP・進捗は保持）
             success = github_sync_engine(PROG_PATH, mode="upload")
+            new_level, new_exp, _ = calculate_user_stats(u_id)
+
+            if gained_exp > 0:
+                st.session_state["home_exp_event"] = {
+                    "gained_exp": int(gained_exp),
+                    "old_level": int(old_level),
+                    "new_level": int(new_level),
+                    "source": "checklist"
+                }
 
             if success:
-                st.success("GitHubに同期しました！")
-                st.balloons()
+                st.success("進捗を保存し、GitHubに同期しました！")
             else:
-                st.warning("ローカル保存完了（同期失敗）")
+                st.warning("進捗とEXPはPCに保存しました（GitHub同期は未完了）。")
 
-            st.session_state['page'] = 'checklist'
+            # レベルアップ演出をすぐ表示するためホームへ移動
+            st.session_state["page"] = "main"
             st.rerun()
 
         # 2. 戻るボタン
@@ -2180,28 +2365,50 @@ def show_quiz_engine():
     # 回答用UIの呼び出し
     display_answer_ui(q)
 def get_question_priorities(u_id):
-    """
-    ユーザーの履歴を読み込み、問題ごとの最新の結果をスコアリングする。
-    未出題: 0, 不正解: 1, 正解: 2
+    """問題ごとの累積正答率と最終出題日時を集計する。
+
+    未出題は別枠で最優先。その後は正答率が低い順、同率なら
+    最終出題日時が古い順（日時不明は最も古い扱い）で優先する。
     """
     history_path = f"assets/users/{u_id}/my_all_results.csv"
-    priorities = {}  # {問題文: 判定スコア}
-
+    stats = {}
     if not os.path.exists(history_path):
-        return priorities
+        return stats
 
     try:
-        with open(history_path, mode="r", encoding="utf_8_sig") as f:
+        with open(history_path, mode="r", encoding="utf_8_sig", newline="") as f:
             reader = csv.DictReader(f)
             for row in reader:
-                q_text = row["問題文"]
-                result = row["判定"]
-                # 履歴を上書きしていき、最新の結果を反映させる
-                priorities[q_text] = 1 if result == "不正解" else 2
+                q_text = str(row.get("問題文", "")).strip()
+                if not q_text:
+                    continue
+                item = stats.setdefault(q_text, {"attempts": 0, "correct": 0, "last_attempt": None})
+                item["attempts"] += 1
+                if str(row.get("判定", "")).strip() == "正解":
+                    item["correct"] += 1
+                raw_date = str(row.get("日時", "")).strip()
+                parsed = None
+                for fmt in ("%Y-%m-%d %H:%M:%S", "%Y/%m/%d %H:%M:%S", "%Y-%m-%d", "%Y/%m/%d"):
+                    try:
+                        parsed = datetime.datetime.strptime(raw_date, fmt)
+                        break
+                    except (TypeError, ValueError):
+                        pass
+                if parsed and (item["last_attempt"] is None or parsed > item["last_attempt"]):
+                    item["last_attempt"] = parsed
     except Exception as e:
         print(f"履歴読み込みエラー: {e}")
+    return stats
 
-    return priorities
+
+def get_question_exp(q, is_correct):
+    """既存の難易度別EXPルールで、今回の1問分の獲得EXPを返す。"""
+    if st.session_state.get("user", {}).get("id", "guest") == "guest":
+        return 0
+    level_text = str(q[3]).strip() if len(q) > 3 else "★"
+    multiplier = {"★★": 1.5, "★★★": 2.0, "★★★★": 3.0}.get(level_text, 1.0)
+    return int((100 if is_correct else 20) * multiplier)
+
 def setup_quiz_data():
     """クイズデータをCSVから読み込み、モードに応じた優先順位でセッションにセットする"""
     print("\n" + "=" * 40)
@@ -2260,22 +2467,29 @@ def setup_quiz_data():
         selected_questions = random.sample(all_q, min(len(all_q), requested_count))
         print(f"🎲 モード: テスト (完全ランダム / {len(selected_questions)}問)")
     else:
-        # 【通常モード】未出題(0) > 不正解(1) > 正解(2) の優先順
+        # 【通常モード】未出題 > 累積正答率が低い > 最終出題から時間が経過
         u_id = st.session_state['user'].get('id', 'guest')
-        history_scores = get_question_priorities(u_id)
-
+        question_stats = get_question_priorities(u_id)
+        now = datetime.datetime.now()
         scored_questions = []
         for q in all_q:
-            q_text = q[4]  # 問題文
-            score = history_scores.get(q_text, 0)  # 履歴がなければ0
-            scored_questions.append((score, q))
+            q_text = str(q[4]).strip()  # 問題文（現行CSVに安定IDがないため問題文をキーにする）
+            stat = question_stats.get(q_text)
+            if not stat:
+                # 未出題は正答率に関係なく最優先
+                priority = (0, 0.0, 0.0)
+            else:
+                accuracy = stat["correct"] / stat["attempts"] if stat["attempts"] else 0.0
+                last_attempt = stat["last_attempt"]
+                # 古いほど優先。日時不明は最も古い扱い。
+                age_seconds = (now - last_attempt).total_seconds() if last_attempt else float("inf")
+                priority = (1, accuracy, -age_seconds)
+            scored_questions.append((priority, random.random(), q))
 
-        # 同じスコア内でのランダム性を確保してソート
-        random.shuffle(scored_questions)
-        scored_questions.sort(key=lambda x: x[0])
-
-        selected_questions = [x[1] for x in scored_questions[:10]]
-        print("🧠 モード: 通常 (苦手・未出題優先)")
+        # 同一優先度ではランダム化して偏りを防ぐ
+        scored_questions.sort(key=lambda x: (x[0], x[1]))
+        selected_questions = [x[2] for x in scored_questions[:10]]
+        print("🧠 モード: 未出題 > 低正答率 > 長期間未出題")
 
     # 4. セッション状態の更新
     st.session_state.questions = selected_questions
@@ -2283,6 +2497,9 @@ def setup_quiz_data():
     st.session_state.quiz_finished = False
     st.session_state.current_index = 0
     st.session_state.correct_count = 0
+    st.session_state.quiz_gained_exp = 0
+    u_id = st.session_state.get("user", {}).get("id", "guest")
+    st.session_state.quiz_start_level = calculate_user_stats(u_id)[0] if u_id != "guest" else 1
 
     print(f"✅ セットアップ完了: {len(selected_questions)}問を抽出")
     st.rerun()
@@ -2317,6 +2534,9 @@ def process_answer(user_ans, correct_data, q, is_written=False, written_text=Non
     # 4択の場合、CSVの「正解」列には番号ではなく、選択肢の文章を保存したい場合はここで調整可能
     # 今回は既存のロジックを維持し、CSVの正解列はそのまま correct_data の先頭を出力します
     save_quiz_history(q, actual_save_ans, display_correct_ans, is_ok)
+    gained_exp = get_question_exp(q, is_ok)
+    st.session_state["last_question_gained_exp"] = gained_exp
+    st.session_state["quiz_gained_exp"] = int(st.session_state.get("quiz_gained_exp", 0)) + gained_exp
 
     st.rerun()
 def display_answer_ui(q):
@@ -2385,6 +2605,12 @@ def display_feedback(q):
     else:
         st.error("⚡ **不正解...**")
 
+    question_exp = int(st.session_state.get("last_question_gained_exp", 0))
+    if question_exp > 0:
+        st.markdown(f"<div class='pq-stat-card' style='margin:8px 0;'><div class='pq-stat-label'>今回の獲得経験値</div><div class='pq-stat-value'>✨ +{question_exp} EXP</div></div>", unsafe_allow_html=True)
+    elif st.session_state.get("user", {}).get("id", "guest") == "guest":
+        st.caption("ゲストモードでは経験値は加算されません。")
+
     with st.container(border=True):
         st.markdown(f"**【解説】**\n\n{explanation}")
 
@@ -2449,6 +2675,9 @@ def show_result_screen():
     # --- UI表示 ---
     col1, col2, col3 = st.columns(3)
     col2.metric("正答率", f"{rate}%", f"{correct} / {total}")
+    quiz_gained_exp = int(st.session_state.get("quiz_gained_exp", 0))
+    if quiz_gained_exp > 0:
+        st.success(f"✨ 今回の学習で **+{quiz_gained_exp} EXP** 獲得しました！")
 
     if mode == "test":
         pass_line = st.session_state.get('pass_line', 80)
@@ -2461,6 +2690,16 @@ def show_result_screen():
     st.divider()
     if st.button("メニューへ戻る", type="primary", use_container_width=True):
         st.session_state.test_recorded = False  # フラグをリセット
+        if quiz_gained_exp > 0:
+            u_id = st.session_state.get("user", {}).get("id", "guest")
+            new_level = calculate_user_stats(u_id)[0] if u_id != "guest" else 1
+            old_level = int(st.session_state.get("quiz_start_level", new_level))
+            st.session_state["home_exp_event"] = {
+                "gained_exp": quiz_gained_exp,
+                "old_level": old_level,
+                "new_level": new_level,
+                "source": "quiz"
+            }
         quit_quiz()
 def quit_quiz():
     """クイズを中断し、データを同期してからメニューに戻る"""
@@ -4093,20 +4332,51 @@ def apply_pquest_theme():
       background:#e9f5f0;color:#155d4e;font-size:.8rem;font-weight:800; }
     /* Responsive layout: Streamlit columns become comfortable full-width blocks on phones. */
     [data-testid="stHorizontalBlock"] { gap:clamp(.55rem,1.3vw,1rem); }
-    @media(max-width:900px) {
-      .block-container { padding:.9rem .8rem 2.5rem; }
+    @media(max-width:1100px) {
+      .block-container { padding-left:1.25rem; padding-right:1.25rem; }
       .pq-hero { border-radius:20px; }
     }
-    @media(max-width:700px) {
-      .block-container { padding:.7rem .65rem 2rem; }
+    /* タブレット：カードは2列、本文は読みやすい幅に */
+    @media(min-width:701px) and (max-width:1100px) {
       [data-testid="stHorizontalBlock"] { flex-wrap:wrap; }
-      [data-testid="column"] { min-width:100%!important;width:100%!important;flex:1 1 100%!important; }
+      [data-testid="stHorizontalBlock"] > [data-testid="column"] {
+        min-width:calc(50% - .6rem)!important; flex:1 1 calc(50% - .6rem)!important;
+      }
+    }
+    @media(max-width:700px) {
+      .block-container { padding:.7rem .65rem 7.2rem; }
+      [data-testid="stHorizontalBlock"] { flex-wrap:wrap; }
+      [data-testid="stHorizontalBlock"] > [data-testid="column"] {
+        min-width:100%!important;width:100%!important;flex:1 1 100%!important;
+      }
       div.stButton>button,div.stDownloadButton>button { min-height:3.15rem;font-size:.96rem; }
       [data-testid="stMetric"] { padding:11px 12px; }
       .pq-hero { padding:22px 18px;border-radius:17px; }
       .pq-card-desc { min-height:0; }
       .pq-section-head { margin-top:1.25rem; }
+      [data-testid="stSidebar"] { max-width:min(84vw, 320px); }
+      [data-testid="stSidebarCollapsedControl"] { z-index:10000!important; }
+      .st-key-pq_mobile_nav {
+        position:fixed!important; left:0!important; right:0!important; bottom:0!important;
+        z-index:9999!important; width:100%!important; padding:.42rem .35rem calc(.42rem + env(safe-area-inset-bottom))!important;
+        background:rgba(255,255,255,.97)!important; border-top:1px solid #dce8e3!important;
+        box-shadow:0 -8px 24px rgba(20,55,48,.10)!important; backdrop-filter:blur(14px);
+      }
+      .st-key-pq_mobile_nav [data-testid="stHorizontalBlock"] { flex-wrap:nowrap!important; gap:.15rem!important; }
+      .st-key-pq_mobile_nav [data-testid="column"] { min-width:0!important;width:20%!important;flex:1 1 20%!important; }
+      .st-key-pq_mobile_nav div.stButton>button {
+        min-height:3.2rem!important;height:3.2rem!important;padding:.2rem .05rem!important;
+        border:0!important;border-radius:11px!important;background:transparent!important;
+        box-shadow:none!important;color:#526a63!important;font-size:.68rem!important;
+        white-space:pre-line!important;line-height:1.25!important;
+      }
+      .st-key-pq_mobile_nav div.stButton>button[kind="primary"] {
+        background:#e8f5ef!important;color:#116b57!important;border:1px solid #cce8dc!important;
+      }
+      .st-key-pq_mobile_nav div.stButton>button p { font-size:.68rem!important;font-weight:800!important; }
+      [data-testid="stForm"] { border-radius:14px!important; }
     }
+    @media(min-width:701px) { .st-key-pq_mobile_nav { display:none!important; } }
     @media(prefers-reduced-motion:reduce) { * { transition:none!important;animation:none!important; } }
     </style>
     """, unsafe_allow_html=True)
@@ -4176,6 +4446,62 @@ def render_global_navigation(current_page, is_guest=False, role="一般", user=N
         if st.button("🚪 ログアウト", key="pq_nav_logout", use_container_width=True):
             st.session_state.clear()
             st.rerun()
+
+
+def render_mobile_navigation(current_page, is_guest=False):
+    """スマホ用の固定ボトムナビ。主要画面へワンタップで移動できる。"""
+    if is_guest:
+        items = [("🏠\nホーム", "main"), ("📝\n問題演習", "quiz"), ("🔎\n検索", "search"), ("☰\nその他", "more")]
+    else:
+        items = [("🏠\nホーム", "main"), ("📝\n問題演習", "quiz"), ("☑️\nチェック", "checklist"), ("📊\n学習履歴", "review"), ("☰\nその他", "more")]
+    with st.container(key="pq_mobile_nav"):
+        cols = st.columns(len(items), gap="small")
+        for col, (label, page_id) in zip(cols, items):
+            with col:
+                active = (current_page == page_id
+                      or (page_id == "checklist" and current_page == "checklist_detail")
+                      or (page_id == "more" and current_page in {"study", "meeting", "diary", "simulation", "board", "search", "mentor_dashboard", "mentor_matrix", "mentor_users", "master_editor"}))
+                if st.button(label, key=f"pq_mobile_{page_id}", use_container_width=True,
+                             type="primary" if active else "secondary"):
+                    st.session_state["page"] = page_id
+                    if page_id == "main":
+                        st.session_state["sub_page"] = "menu"
+                    st.rerun()
+
+
+def show_more_page(is_guest=False, role="一般"):
+    """スマホの「その他」画面。主要ナビに収まらない機能をまとめる。"""
+    st.markdown("## ☰ その他のメニュー")
+    st.caption("必要な機能を選んでください。")
+    if is_guest:
+        items = [
+            ("🔎", "統合検索", "公開されている問題・資料を検索", "search"),
+        ]
+    else:
+        items = [
+            ("📔", "おまとめノート", "学んだことや気づきを記録", "diary"),
+            ("🧪", "シミュレーション", "持参薬鑑別・レジメン監査・TDM", "simulation"),
+            ("📚", "資料ライブラリ", "マニュアルや学習資料を確認", "study"),
+            ("💬", "掲示板", "質問・相談・情報共有", "board"),
+            ("🔎", "統合検索", "問題・資料・掲示板を検索", "search"),
+        ]
+    if not is_guest and any(r in str(role) for r in ["管理者", "教育係", "メンター"]):
+        items.extend([
+            ("🎓", "教育ダッシュボード", "職員の学習状況を確認", "mentor_dashboard"),
+            ("⚙️", "マスター管理", "問題やマスターを管理", "master_editor"),
+        ])
+    for icon, title, desc, page_id in items:
+        with st.container(border=True):
+            st.markdown(f"**{icon} {title}**")
+            st.caption(desc)
+            if st.button(f"{title}を開く →", key=f"pq_more_{page_id}", use_container_width=True):
+                st.session_state["page"] = page_id
+                if page_id == "master_editor":
+                    st.session_state.master_mode = "list"
+                st.rerun()
+    if st.button("🚪 ログアウト", key="pq_more_logout", use_container_width=True):
+        st.session_state.clear()
+        st.rerun()
 
 
 def render_home_card(icon, title, description, page_id, tag=""):
@@ -4390,6 +4716,20 @@ def show_main_menu():
     except Exception:
         level, exp, points = 1, 0, 0
 
+    # クイズ／チェックリストで獲得したEXPをホーム復帰時に一度だけ通知
+    home_exp_event = st.session_state.pop("home_exp_event", None)
+    if home_exp_event:
+        gained = int(home_exp_event.get("gained_exp", 0))
+        old_level = int(home_exp_event.get("old_level", level))
+        new_level = int(home_exp_event.get("new_level", level))
+        if new_level > old_level:
+            st.balloons()
+            st.success(f"🎉 レベルアップ！ Lv.{old_level} → Lv.{new_level}！ 今回 **+{gained} EXP** 獲得しました！")
+            st.toast("新しいレベルに到達しました！")
+        elif gained > 0:
+            source_label = "問題演習" if home_exp_event.get("source") == "quiz" else "チェックリスト"
+            st.success(f"✨ {source_label}で **+{gained} EXP** 獲得しました！")
+
     st.markdown(
         f"<section class='pq-hero'><div class='pq-hero-kicker'>YOUR PHARMACY LEARNING SPACE</div>"
         f"<div class='pq-hero-title'>おかえりなさい、{name} さん</div>"
@@ -4412,6 +4752,7 @@ def show_main_menu():
                 f"<div class='pq-stat-value'>{value}</div><div class='pq-stat-help'>{help_text}</div></div>",
                 unsafe_allow_html=True
             )
+    st.progress(min(1.0, max(0.0, int(exp) / 1000)), text=f"次のレベルまで：{int(exp)} / 1,000 EXP")
 
     st.markdown("<div class='pq-quick'><div class='pq-quick-label'>START HERE · まずはここから</div>"
                 "<div class='pq-quick-title'>今日の学習を始めましょう</div>"
@@ -4567,6 +4908,11 @@ def main():
     elif current_page == 'simulation':
         show_simulation_page()
 
+    elif current_page == 'more':
+        show_more_page(
+            is_guest=st.session_state.get("is_guest", False),
+            role=u_role
+        )
 
     elif current_page == 'master_editor':
         # フォーム編集モードならエディタを、それ以外（"list"など）なら一覧画面を表示する
@@ -4580,6 +4926,12 @@ def main():
         if st.button("ホームへ戻る"):
             st.session_state['page'] = 'main'
             st.rerun()
+
+    # スマホでは下部固定ナビを表示（デスクトップではCSSで非表示）
+    render_mobile_navigation(
+        current_page=st.session_state.get("page", "main"),
+        is_guest=st.session_state.get("is_guest", False)
+    )
 
 if __name__ == "__main__":
     main()
