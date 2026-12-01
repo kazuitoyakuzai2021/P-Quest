@@ -15,7 +15,6 @@ import numpy as np
 import urllib.parse
 import hashlib
 from collections import Counter
-from datetime import datetime
 ##streamlit run app.py
 # --- 1. 設定・パス関連 ---
 LOGIN_FILE = "assets/spread_data/login_data.csv"
@@ -921,7 +920,7 @@ def show_diary_page():
 
     if is_new:
         st.subheader("📝 今日の学びを記録する")
-        current_date = datetime.now().date().strftime("%Y-%m-%d")
+        current_date = datetime.datetime.now().date().strftime("%Y-%m-%d")
         default_content = ""
         current_comment = ""
         badge_text = "新規作成"
@@ -1642,7 +1641,7 @@ def render_matrix_view():
             st.download_button(
                 label="📗 Excelレポートをダウンロード (全部門)",
                 data=output.getvalue(),
-                file_name=f"進捗比較マトリックス_{datetime.now().strftime('%Y%m%d')}.xlsx",
+                file_name=f"進捗比較マトリックス_{datetime.datetime.now().strftime('%Y%m%d')}.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 width='stretch'
             )
@@ -2032,7 +2031,7 @@ def render_questions_form_editor():
         else:
             try:
                 # 現在の時刻とユーザー名を取得
-                current_time = datetime.now().strftime("%Y-%m-%d %H:%M")
+                current_time = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
                 current_user = st.session_state.user.get('name', 'admin')
 
                 # --- A. 資料ライブラリへの追加 (URL登録のみ) ---
@@ -4063,10 +4062,10 @@ def show_tdm_simulation():
             base_df = st.session_state.dose_h.dropna(subset=['Day', '時刻'])
             if base_df.empty: return df
             base_row = base_df.iloc[0]
-            base_t = datetime.strptime(f"{int(base_row['Day'])} {base_row['時刻']}", "%d %H:%M")
+            base_t = datetime.datetime.strptime(f"{int(base_row['Day'])} {base_row['時刻']}", "%d %H:%M")
 
             df['rel_t'] = df.apply(
-                lambda r: (datetime.strptime(f"{int(r['Day'])} {r['時刻']}", "%d %H:%M") - base_t).total_seconds() / 3600
+                lambda r: (datetime.datetime.strptime(f"{int(r['Day'])} {r['時刻']}", "%d %H:%M") - base_t).total_seconds() / 3600
                 if pd.notna(r['Day']) and pd.notna(r['時刻']) else np.nan,
                 axis=1)
         except:
