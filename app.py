@@ -14,6 +14,7 @@ import io
 import numpy as np
 import urllib.parse
 import hashlib
+import html
 from collections import Counter
 ##streamlit run app.py
 # --- 1. 設定・パス関連 ---
@@ -38,15 +39,24 @@ if not os.path.exists(LOGIN_FILE):
 
 @st.cache_data(ttl=30, show_spinner=False)
 def _read_master_csv_cached(path, modified_ns, file_size, encoding):
-    """更新時刻・サイズをキーにして共通マスターCSVだけを短時間キャッシュする。"""
-    return pd.read_csv(path, encoding=encoding)
+    """文字コードを自動判定し、共通マスターCSVを短時間キャッシュする。"""
+    # 既存データにはWindows由来のCP932（Shift-JIS互換）もあるため、
+    # UTF-8で読めない場合はCP932で再読み込みする。
+    try:
+        return pd.read_csv(path, encoding=encoding)
+    except UnicodeDecodeError:
+        if encoding.lower().replace("-", "").replace("_", "") in ("cp932", "shiftjis"):
+            raise
+        return pd.read_csv(path, encoding="cp932")
 
 
 def read_master_csv(path, encoding="utf_8_sig"):
-    """マスターCSVの読み込み。ファイル更新後は自動的にキャッシュを切り替える。"""
+    """マスターCSVをUTF-8 BOM付き／CP932の両方に対応して読み込む。"""
     try:
         stat = os.stat(path)
-        return _read_master_csv_cached(path, stat.st_mtime_ns, stat.st_size, encoding).copy()
+        return _read_master_csv_cached(
+            path, stat.st_mtime_ns, stat.st_size, encoding
+        ).copy()
     except FileNotFoundError:
         return pd.DataFrame()
 
@@ -570,7 +580,7 @@ def show_staff_confirmation_page():
                 unsafe_allow_html=True)
             agreed = st.checkbox("同意してログイン", value=True)
 
-            if st.button("ログイン", use_container_width=True):
+            if st.button("ログイン", width="stretch"):
                 user = check_login(u_id, u_pw)
                 if user:
                     st.session_state['logged_in'] = True
@@ -584,11 +594,11 @@ def show_staff_confirmation_page():
             st.markdown("<hr style='margin: 20px 0; border:0; border-top:1px solid #eee;'>", unsafe_allow_html=True)
             col_g, col_s = st.columns(2)
             with col_g:
-                if st.button("👤 ゲスト", use_container_width=True):
+                if st.button("👤 ゲスト", width="stretch"):
                     st.session_state['is_guest'] = True
                     st.rerun()
             with col_s:
-                if st.button("📝 新規登録", use_container_width=True):
+                if st.button("📝 新規登録", width="stretch"):
                     st.session_state['view'] = 'signup'  # 表示をsignupに切り替え
                     st.session_state['is_staff_confirmed'] = True  # 最初のゲートを通過させる
                     st.rerun()
@@ -664,7 +674,7 @@ def show_signup_page():
             # --- 合言葉入力 ---
             security_code = st.text_input("登録用合言葉（管理者から聞いてください）", type="password")
 
-            if st.form_submit_button("登録を実行する", use_container_width=True):
+            if st.form_submit_button("登録を実行する", width="stretch"):
                 # 1. フォームの入力漏れチェック
                 if len(new_id) == 6 and new_name and len(new_pw) == 4:
 
@@ -952,7 +962,7 @@ def show_diary_page():
     col_save, col_del, col_space = st.columns([1, 1, 2])
 
     with col_save:
-        if st.button("💾 日誌を保存して同期", type="primary", use_container_width=True):
+        if st.button("💾 日誌を保存して同期", type="primary", width="stretch"):
             if not content.strip():
                 st.error("内容を入力してください。")
             else:
@@ -984,7 +994,7 @@ def show_diary_page():
 
     with col_del:
         if not is_new:
-            if st.button("🗑 記録を削除", use_container_width=True):
+            if st.button("🗑 記録を削除", width="stretch"):
                 df = df[df["日付"] != current_date]
                 df.to_csv(DIARY_CSV, index=False, encoding="utf_8_sig")
                 # 削除時も同期
@@ -1000,7 +1010,7 @@ def show_diary_page():
         st.divider()
         st.subheader("👨‍🏫 指導者用フィードバック入力")
         new_comment = st.text_area("アドバイス・返信", value=current_comment, key="mentor_comment")
-        if st.button("コメントを登録・同期", use_container_width=True):
+        if st.button("コメントを登録・同期", width="stretch"):
             with st.spinner("反映中..."):
                 df.loc[df["日付"] == current_date, "コメント"] = new_comment
                 df.to_csv(DIARY_CSV, index=False, encoding="utf_8_sig")
@@ -1016,6 +1026,619 @@ def show_diary_page():
 # ==========================================
 #　チェックリスト
 # ==========================================
+
+
+# ==========================================
+# 新人教育プログラム（期間管理・成長マップ）
+# ==========================================
+TRAINING_PROGRAM_PATH = "assets/spread_data/training_programs.json"
+TRAINING_PROGRESS_PATH = "assets/spread_data/training_positions.csv"
+TRAINING_AUDIT_PATH = "assets/spread_data/training_position_history.csv"
+TRAINING_ITEM_PROGRESS_PATH = "assets/spread_data/training_item_progress.csv"
+TRAINING_EVALUATION_PATH = "assets/spread_data/training_evaluations.csv"
+
+DEFAULT_TRAINING_PROGRAMS = {
+    "調剤室業務": {
+        "title": "調剤室新人プログラム（1年目）",
+        "periods": ["期間1", "期間2", "期間3", "期間4", "期間5", "期間6以降"],
+        "items": [
+            {"name": "① 計数調剤", "goal": "正確かつ迅速に計数調剤ができる", "details": "計数調剤（PDA）、毒薬管理システム、消耗品の交換", "start_period": 0},
+            {"name": "①’ 一包化調剤", "goal": "正確かつ迅速に一包化調剤ができる", "details": "一包化巻き取り、CAT操作（始業前発行分を10時頃を目安に終了する）、調剤変更", "start_period": 0},
+            {"name": "② 計量調剤・麻薬調剤", "goal": "正確かつ迅速に計量調剤ができる", "details": "処方鑑査、散剤・水剤・外用（計量）調剤鑑査システム、計数調剤（11時発行分までを12:30を目安に終了）、麻薬調剤（内服／注射）", "start_period": 1},
+            {"name": "③ 窓口業務", "goal": "窓口対応を学ぶ", "details": "外来指導患者への対応、院外処方箋対応、外来持ち帰り物品対応、投薬", "start_period": 2},
+            {"name": "④ 電話", "goal": "電話対応を学ぶ", "details": "研修生と名乗り、至急・薬剤に関する問い合わせに対応", "start_period": 3},
+            {"name": "⑤ 処方鑑査", "goal": "正確かつ迅速に処方前鑑査ができる", "details": "疑義照会、検査値の見方を知る", "start_period": 3},
+            {"name": "⑥ 鑑査", "goal": "正確かつ迅速に鑑査ができる", "details": "最終監査（PDA）", "start_period": 4},
+        ],
+        "evaluations": [
+            "評価①：時間内に正確な調剤 5枚/5分（計数調剤のみ・疑義照会なし）",
+            "評価②：実技テスト（散剤・水剤・軟膏）",
+            "評価③：内規テスト 7割以上正解で合格",
+            "評価④：時間内に正確な調剤 10枚/60分（疑義照会・計量調剤あり）",
+            "評価⑤：窓口テスト 7割以上正解で合格",
+            "評価①・②合格＋免許登録で調剤ダブル監査解除／評価③合格で最終鑑査（ダブル鑑査）開始／評価④合格で最終鑑査ダブル監査解除",
+        ],
+        "period_evaluations": {
+            "0": ["評価①：時間内に正確な調剤 5枚/5分（計数調剤のみ・疑義照会なし）"],
+            "1": ["評価②：実技テスト（散剤・水剤・軟膏）"],
+            "2": ["評価③：内規テスト 7割以上正解で合格"],
+            "3": ["評価④：時間内に正確な調剤 10枚/60分（疑義照会・計量調剤あり）", "評価⑤：窓口テスト 7割以上正解で合格"],
+            "4": ["評価⑥：時間内に正確な調剤 10枚/60分（疑義照会・計量調剤あり）"],
+        },
+    },
+    "注射室業務": {
+        "title": "注射室新人プログラム（1年目）",
+        "periods": ["期間1", "期間2", "期間3", "期間4", "期間5", "期間6以降"],
+        "items": [
+            {"name": "① 集計表取り揃え／定時処方調剤", "goal": "正確かつ迅速に集計表の取りそろえ、定時処方の調剤ができる", "details": "集計表に基づく取りそろえ、物流請求、消耗品交換、機器トラブル、PDA・ピッキングマシーン・IRISの使用、処方鑑査、調剤", "start_period": 0},
+            {"name": "② 化学療法の調剤", "goal": "外来・入院化学療法の調剤ができる", "details": "外来・入院化学療法の運用の違い、定時処方と化学療法の運用の違いを理解し、PDAで調剤する", "start_period": 2},
+            {"name": "③ 電話", "goal": "電話対応を学ぶ", "details": "研修生と名乗り、至急・薬剤に関する問い合わせに対応", "start_period": 3},
+            {"name": "④ 窓口対応", "goal": "窓口対応を学ぶ", "details": "麻薬払出、麻薬返却、請求薬の受払い対応", "start_period": 4},
+            {"name": "⑤ 注射鑑査", "goal": "正確かつ迅速に鑑査ができる", "details": "", "start_period": 5},
+        ],
+        "evaluations": [
+            "評価①：ピッキングリストの監査で3日連続、上位者から指摘なし",
+            "評価②：時間内に正確な調剤 1カート/15分（疑義照会なし）",
+            "評価③：時間内に正確な調剤 1カート/30分（疑義照会あり）",
+            "評価④：内規テスト 7割以上正解で合格",
+            "評価⑤：評価基準は注射室プログラムに従う",
+            "評価⑥：調剤 1カート/15分×2カート、鑑査 1カート/10分×2カート（疑義照会あり・調剤と鑑査は別カート）",
+            "評価①合格でピッキングリストダブル監査解除／評価②＋③合格＋免許登録で注射調剤ダブル鑑査解除／評価④合格で鑑査（ダブル鑑査）開始／評価⑤合格で一人で窓口対応可／評価⑥合格で鑑査ダブル鑑査解除",
+        ],
+    },
+    "ミキシング": {
+        "title": "ミキシング新人プログラム（1年目）",
+        "periods": ["期間1", "期間2", "期間3"],
+        "items": [
+            {"name": "① 講義", "goal": "無菌操作、抗癌剤の特性、調製方法が理解できる", "details": "曝露対策、無菌操作（TPN/抗癌剤）、ファシールの使用方法", "start_period": 0},
+            {"name": "② TPNの調製", "goal": "TPNの事前監査、確認、準備、調製、片付けが一人でできる", "details": "時間内にミキシングを実施する、入室、無菌操作、ごみの分別", "start_period": 1},
+            {"name": "③ 抗癌剤の調製", "goal": "抗癌剤の事前監査、確認、準備、調製、片付けが一人でできる", "details": "時間内にミキシングを実施する、入室、無菌操作、ごみの分別", "start_period": 2},
+        ],
+        "evaluations": [
+            "評価①：TPNを時間内に正確に調製",
+            "評価②：抗癌剤を時間内に正確に調製",
+            "評価①合格でTPN一人で実施可能／評価②合格で抗癌剤一人で実施可能",
+        ],
+    },
+}
+
+@st.cache_data(ttl=30, show_spinner=False)
+def _training_read_json():
+    os.makedirs(os.path.dirname(TRAINING_PROGRAM_PATH), exist_ok=True)
+    if not os.path.exists(TRAINING_PROGRAM_PATH):
+        with open(TRAINING_PROGRAM_PATH, "w", encoding="utf-8-sig") as f:
+            json.dump(DEFAULT_TRAINING_PROGRAMS, f, ensure_ascii=False, indent=2)
+        _training_read_json.clear()
+        if "github_sync_engine" in globals():
+            github_sync_engine(TRAINING_PROGRAM_PATH, mode="upload")
+        return DEFAULT_TRAINING_PROGRAMS.copy()
+    try:
+        with open(TRAINING_PROGRAM_PATH, "r", encoding="utf-8-sig") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return DEFAULT_TRAINING_PROGRAMS.copy()
+        # 既存JSONに部署ごとの期間数と開始期間を反映する。
+        # 注射室・ミキシングは今回の初期配置を確定するため、既存の旧初期値(全項目=期間1)も更新する。
+        migrated = False
+        for dept, default_prog in DEFAULT_TRAINING_PROGRAMS.items():
+            if dept not in data or not isinstance(data[dept], dict):
+                data[dept] = default_prog
+                migrated = True
+                continue
+            current_prog = data[dept]
+            if dept in ["注射室業務", "ミキシング"] and current_prog.get("periods") != default_prog.get("periods"):
+                current_prog["periods"] = list(default_prog.get("periods", []))
+                migrated = True
+            elif not current_prog.get("periods"):
+                current_prog["periods"] = list(default_prog.get("periods", []))
+                migrated = True
+            default_items = {str(x.get("name", "")): x for x in default_prog.get("items", [])}
+            current_items = current_prog.get("items", [])
+            for item in current_items:
+                base = default_items.get(str(item.get("name", "")), {})
+                if "start_period" in base:
+                    if "start_period" not in item or (dept in ["注射室業務", "ミキシング"] and item.get("start_period") != base.get("start_period")):
+                        item["start_period"] = base["start_period"]
+                        migrated = True
+            if "period_evaluations" not in current_prog and "period_evaluations" in default_prog:
+                current_prog["period_evaluations"] = default_prog["period_evaluations"]
+                migrated = True
+        if migrated:
+            with open(TRAINING_PROGRAM_PATH, "w", encoding="utf-8-sig") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+            if "github_sync_engine" in globals():
+                github_sync_engine(TRAINING_PROGRAM_PATH, mode="upload")
+        return data
+    except Exception as e:
+        st.error(f"教育プログラム設定を読み込めません: {e}")
+        return DEFAULT_TRAINING_PROGRAMS.copy()
+
+@st.cache_data(ttl=15, show_spinner=False)
+def _training_read_positions():
+    cols = ["職員ID", "氏名", "部署", "現在期間", "更新者", "更新日時", "コメント"]
+    if not os.path.exists(TRAINING_PROGRESS_PATH):
+        return pd.DataFrame(columns=cols)
+    try:
+        df = read_master_csv(TRAINING_PROGRESS_PATH, encoding="utf_8_sig")
+        for c in cols:
+            if c not in df.columns:
+                df[c] = ""
+        return df[cols].fillna("")
+    except Exception:
+        return pd.DataFrame(columns=cols)
+
+def _training_save_positions(df):
+    os.makedirs(os.path.dirname(TRAINING_PROGRESS_PATH), exist_ok=True)
+    df.to_csv(TRAINING_PROGRESS_PATH, index=False, encoding="utf_8_sig")
+    _training_read_positions.clear()
+    if "github_sync_engine" in globals():
+        github_sync_engine(TRAINING_PROGRESS_PATH, mode="upload")
+
+def _training_read_table(path, columns):
+    """教育プログラム用CSVを安全に読み込む。"""
+    if not os.path.exists(path):
+        return pd.DataFrame(columns=columns)
+    try:
+        df = read_master_csv(path, encoding="utf_8_sig")
+        for col in columns:
+            if col not in df.columns:
+                df[col] = ""
+        return df[columns].fillna("")
+    except Exception as e:
+        st.warning(f"教育プログラムの記録を読み込めませんでした: {os.path.basename(path)}（{e}）")
+        return pd.DataFrame(columns=columns)
+
+
+def _training_append_record(path, row, columns):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    old = _training_read_table(path, columns)
+    new = pd.concat([old, pd.DataFrame([row])], ignore_index=True)
+    new.to_csv(path, index=False, encoding="utf_8_sig")
+    if "github_sync_engine" in globals():
+        github_sync_engine(path, mode="upload")
+    return new
+
+
+def _training_item_state(uid, dept, item_name):
+    df = _training_read_table(TRAINING_ITEM_PROGRESS_PATH,
+        ["職員ID", "部署", "項目", "本人チェック", "本人チェック日時", "承認状態", "承認者", "承認日時", "コメント"])
+    rows = df[(df["職員ID"].astype(str) == str(uid)) & (df["部署"].astype(str) == str(dept)) & (df["項目"].astype(str) == str(item_name))]
+    return rows.iloc[-1].to_dict() if not rows.empty else {}
+
+
+def _training_item_start(item):
+    """項目の開始期間。未設定はNoneとして勝手に開始時期を決めない。"""
+    value = item.get("start_period")
+    try:
+        return max(0, int(value)) if value is not None and str(value).strip() != "" else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _training_is_approver(user):
+    role = str(user.get("role", "一般"))
+    name = str(user.get("name", ""))
+    uid = str(user.get("id", "guest"))
+    return uid != "guest" and not any(x in role for x in ["新人", "新採", "研修生"])
+
+
+TRAINING_INDEPENDENCE_ITEMS = {
+    "調剤室業務": ["計数調剤", "計量調剤", "一包化調剤", "麻薬調剤", "処方監査", "最終監査", "窓口業務"],
+    "注射室業務": ["集計表の確認", "定時の調剤", "未来日外来の調剤", "化学療法の調剤", "削除せんの回収", "終了業務", "麻薬の受け取りと払い出し", "最終監査"],
+    "ミキシング": ["TPN", "抗がん剤"],
+}
+
+
+def _training_independence_status(uid, dept, item_name):
+    """独り立ち状況は業務ごとの先輩承認をもって判定する。"""
+    state = _training_item_state(uid, dept, item_name)
+    return str(state.get("承認状態", "未実施")) == "承認済み", state
+
+
+def _training_independence_groups(uid, dept):
+    """業務を「独り立ち」と「ダブルチェック」に二分して返す。"""
+    independent_items, double_check_items = [], []
+    for item_name in TRAINING_INDEPENDENCE_ITEMS.get(dept, []):
+        independent, _ = _training_independence_status(uid, dept, item_name)
+        (independent_items if independent else double_check_items).append(item_name)
+    return independent_items, double_check_items
+
+
+def _render_learner_independence_overview(uid, dept, compact=False):
+    """新人1名×部署1つの独り立ち状況を一目で見せる。"""
+    independent_items, double_check_items = _training_independence_groups(uid, dept)
+    total = len(independent_items) + len(double_check_items)
+    st.markdown(f"**{dept}　{len(independent_items)}/{total} 項目 独り立ち**")
+    if independent_items:
+        st.markdown("<span style='color:#16834a;font-weight:700'>● 独り立ち</span>　" + "、".join(independent_items), unsafe_allow_html=True)
+    else:
+        st.caption("● 独り立ち：なし")
+    if double_check_items:
+        st.markdown("<span style='color:#c62828;font-weight:700'>● ダブルチェック</span>　" + "、".join(double_check_items), unsafe_allow_html=True)
+    else:
+        st.markdown("<span style='color:#16834a;font-weight:700'>● ダブルチェック：なし</span>", unsafe_allow_html=True)
+
+
+
+def _training_current_period_info(uid, dept, program, positions=None):
+    """新人の現在期間と、その期間に開始する教育項目を返す。"""
+    if positions is None:
+        positions = _training_read_positions()
+    periods = program.get("periods", []) or []
+    mine = positions[(positions["職員ID"].astype(str) == str(uid)) & (positions["部署"].astype(str) == str(dept))]
+    if not periods:
+        return None, "期間未設定", [], [], False
+    idx = 0
+    configured = not mine.empty
+    if configured:
+        try:
+            idx = max(0, min(int(mine.iloc[-1]["現在期間"]), len(periods) - 1))
+        except (TypeError, ValueError):
+            idx = 0
+    current_label = str(periods[idx])
+    items = program.get("items", []) or []
+    mapped = [x for x in items if _training_item_start(x) is not None]
+    if mapped:
+        current_items = [x for x in mapped if _training_item_start(x) <= idx]
+        return idx, current_label, current_items, [], configured
+    # 元資料に期間ごとの割当がない部署は、今期の目標と断定せず全体目標として表示する。
+    return idx, current_label, [], items, configured
+
+
+def _render_training_period_targets(uid, dept, program, positions=None, compact=False):
+    idx, period_label, current_items, unassigned_items, configured = _training_current_period_info(
+        uid, dept, program, positions
+    )
+    # 職員が初めてその部署に入った時点では期間1から開始する。教育者の設定待ちにはしない。
+    st.markdown(f"**現在期間：{period_label}**")
+    if current_items:
+        st.markdown("<div style='font-weight:700;margin:3px 0 5px'>今期に取り組む目標</div>", unsafe_allow_html=True)
+        for item in current_items:
+            name = str(item.get("name", "教育項目"))
+            goal = str(item.get("goal", "")).strip()
+            details = str(item.get("details", "")).strip()
+            line = f"**{name}**" + (f"：{goal}" if goal else "")
+            st.markdown(line)
+            if details and not compact:
+                st.caption(details)
+    elif unassigned_items:
+        st.caption("期間ごとの割当は元資料に記載がないため、以下は全体目標です（今期分の確定表示ではありません）。")
+        for item in unassigned_items:
+            name = str(item.get("name", "教育項目"))
+            goal = str(item.get("goal", "")).strip()
+            st.markdown(f"**{name}**" + (f"：{goal}" if goal else ""))
+    else:
+        st.caption("この期間に開始する目標は登録されていません。")
+    return idx, period_label
+
+
+def _render_training_dept_snapshot(uid, dept, program, positions=None, compact=False):
+    """ホーム画面共通：部署ごとの期間・今期目標・各業務の状態を一枚に集約。"""
+    independent, double_check = _training_independence_groups(uid, dept)
+    total = len(independent) + len(double_check)
+    idx, period_label, current_items, unassigned_items, configured = _training_current_period_info(
+        uid, dept, program, positions
+    )
+    goals = current_items if current_items else unassigned_items
+    if current_items:
+        target_label = "今期の目標"
+    elif unassigned_items:
+        target_label = "教育項目（期間別の割当なし）"
+    else:
+        target_label = "今期の目標"
+    target_html = "".join(
+        f"<div class='pq-training-goal'><b>{html.escape(str(x.get('name','教育項目')))}</b>"
+        + (f"：{html.escape(str(x.get('goal','')))}" if str(x.get('goal','')).strip() else "")
+        + "</div>" for x in goals
+    ) or "<div class='pq-training-empty'>この期間に開始する目標はありません</div>"
+    status_html = "".join(
+        f"<div class='pq-training-status {'is-independent' if name in independent else 'is-double'}'>"
+        f"<span>{html.escape(name)}</span><b>{'独り立ち' if name in independent else 'ダブルチェック'}</b></div>"
+        for name in TRAINING_INDEPENDENCE_ITEMS.get(dept, [])
+    )
+    card = f"""
+    <div class='pq-training-snapshot'>
+      <div class='pq-training-head'><div class='pq-training-dept'>{html.escape(str(dept))}</div>
+        <div class='pq-training-period'>{html.escape(str(period_label))}</div></div>
+      <div class='pq-training-target-title'>{target_label}</div>
+      <div class='pq-training-targets'>{target_html}</div>
+      <div class='pq-training-counts'><span class='pq-training-green'>独り立ち {len(independent)}/{total}</span>
+        <span class='pq-training-red'>ダブルチェック {len(double_check)}/{total}</span></div>
+      <div class='pq-training-status-list'>{status_html}</div>
+    </div>"""
+    st.markdown(card, unsafe_allow_html=True)
+
+
+def _render_independence_list(uid, dept, items):
+    st.markdown("### 独り立ち状況")
+    st.caption("新人本人が実施を申告し、先輩薬剤師が承認すると『独り立ち』になります。")
+    cols = st.columns(2)
+    for i, item_name in enumerate(items):
+        independent, state = _training_independence_status(uid, dept, item_name)
+        with cols[i % 2]:
+            if independent:
+                st.success(f"✓ {item_name}：独り立ち")
+                st.caption(f"承認：{state.get('承認者','')}　{state.get('承認日時','')}")
+            elif str(state.get("本人チェック", "")) == "1":
+                st.error(f"{item_name}：ダブルチェック")
+            else:
+                st.markdown(f"<span style='color:#c62828;font-weight:700'>{html.escape(item_name)}：ダブルチェック</span>", unsafe_allow_html=True)
+                checked = st.checkbox(f"{item_name}を実施しました", key=f"independent_check_{uid}_{dept}_{i}")
+                if st.button(f"{item_name}を提出", key=f"independent_submit_{uid}_{dept}_{i}", width="stretch"):
+                    if not checked:
+                        st.warning("実施チェックを入れてから提出してください。")
+                    else:
+                        now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                        _training_append_record(TRAINING_ITEM_PROGRESS_PATH, {
+                            "職員ID": uid, "部署": dept, "項目": item_name, "本人チェック": "1",
+                            "本人チェック日時": now, "承認状態": "確認待ち", "承認者": "", "承認日時": "", "コメント": ""
+                        }, ["職員ID", "部署", "項目", "本人チェック", "本人チェック日時", "承認状態", "承認者", "承認日時", "コメント"])
+                        st.success("先輩薬剤師へ確認を依頼しました。")
+                        st.rerun()
+
+
+def render_training_home_progress(is_educator=False):
+    """ホーム画面用の軽量な教育プログラム進捗表示。"""
+    programs = _training_read_json()
+    positions = _training_read_positions()
+    st.markdown("### 🗺️ 教育プログラム")
+    if not programs:
+        st.caption("教育プログラムはまだ設定されていません。")
+        return
+    if is_educator:
+        if not os.path.exists(LOGIN_CSV):
+            st.caption("職員マスターが見つかりません。")
+            return
+        try:
+            users = read_master_csv(LOGIN_CSV, encoding="utf_8_sig").fillna("")
+            users = users[users["role"].astype(str).str.contains("新人|新採|研修生", na=False)]
+        except Exception:
+            users = pd.DataFrame()
+        if users.empty:
+            st.caption("新人ユーザーが登録されていません。")
+            return
+        st.markdown("#### 新人別・教育状況一覧")
+        st.caption("各新人の部署ごとに、現在期間・今期の目標・独り立ち業務をまとめて表示します。")
+        for _, u in users.iterrows():
+            uid = str(u["id"])
+            st.markdown(f"**{u['name']}さん**")
+            dept_cols = st.columns(max(1, min(3, len(programs))))
+            for i, (dept, prog) in enumerate(programs.items()):
+                with dept_cols[i % len(dept_cols)]:
+                    _render_training_dept_snapshot(uid, dept, prog, positions, compact=True)
+        if st.button("教育プログラム管理を開く", key="home_open_training_admin", width="stretch"):
+            st.session_state["page"] = "mentor"
+            st.session_state["mentor_menu_v3"] = "🗺️ 教育プログラム管理"
+            st.rerun()
+        return
+
+    uid = str(st.session_state.get("user", {}).get("id", "guest"))
+    if uid == "guest":
+        st.caption("ログインすると自分の教育プログラム進捗を確認できます。")
+        return
+    st.markdown("#### あなたの教育状況")
+    dept_cols = st.columns(max(1, min(3, len(programs))))
+    for i, (dept, prog) in enumerate(programs.items()):
+        with dept_cols[i % len(dept_cols)]:
+            _render_training_dept_snapshot(uid, dept, prog, positions, compact=True)
+    if st.button("成長マップを開く", key="home_open_training_map", width="stretch"):
+        st.session_state["page"] = "training_map"
+        st.rerun()
+
+def show_training_map():
+    """新人向け：現在期間と業務ごとの独り立ち状況を表示する。"""
+    user = st.session_state.get("user", {})
+    uid = str(user.get("id", "guest"))
+    programs = _training_read_json()
+    positions = _training_read_positions()
+    st.title("🗺️ 新人教育プログラム")
+    st.caption("現在の期間と、先輩薬剤師の確認が完了した独り立ち業務を確認できます。")
+    if uid == "guest":
+        st.info("職員ログインすると教育プログラムを確認できます。")
+        return
+    if not programs:
+        st.info("教育プログラムがまだ設定されていません。")
+        return
+    dept = st.selectbox("部署・プログラム", list(programs.keys()), key="training_map_department")
+    program = programs[dept]
+    mine = positions[(positions["職員ID"].astype(str) == uid) & (positions["部署"] == dept)]
+    periods = program.get("periods", [])
+    if not periods:
+        st.warning("期間が設定されていません。"); return
+    current = 0
+    if not mine.empty:
+        try: current = max(0, min(int(mine.iloc[-1]["現在期間"]), len(periods)-1))
+        except (TypeError, ValueError): current = 0
+    st.subheader(program.get("title", dept))
+    _render_training_period_targets(uid, dept, program, positions, compact=False)
+
+    st.markdown("### 業務項目・実施状況")
+    for n, item in enumerate(program.get("items", [])):
+        item_name = str(item.get("name", f"項目{n+1}"))
+        start_period = _training_item_start(item)
+        state = _training_item_state(uid, dept, item_name)
+        started = start_period is not None and current >= start_period
+        with st.container(border=True):
+            st.markdown(f"**{item_name}**")
+            if item.get("goal"):
+                st.write(f"目標：{item.get('goal')}")
+            if item.get("details"):
+                st.caption(item.get("details"))
+            if start_period is None:
+                st.caption("開始期間未設定")
+            elif not started:
+                st.caption(f"開始予定：{periods[start_period] if start_period < len(periods) else '期間設定外'}")
+            else:
+                status = str(state.get("承認状態", "未実施"))
+                if status == "承認済み":
+                    st.success(f"独り立ち確認済み：{state.get('承認者','')}（{state.get('承認日時','')}）")
+                elif status == "差し戻し":
+                    st.warning(f"差し戻し：{state.get('コメント','')}")
+                elif str(state.get("本人チェック", "")) == "1":
+                    st.info("本人チェック済み・先輩の確認待ち")
+                checked = st.checkbox("この業務を実施しました", value=str(state.get("本人チェック", "")) == "1",
+                    key=f"training_self_{uid}_{dept}_{n}", disabled=status == "承認済み")
+                comment = st.text_input("先輩へのコメント（任意）", key=f"training_self_comment_{uid}_{dept}_{n}")
+                if st.button("実施状況を提出", key=f"training_submit_{uid}_{dept}_{n}", width="stretch"):
+                    now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    _training_append_record(TRAINING_ITEM_PROGRESS_PATH, {
+                        "職員ID": uid, "部署": dept, "項目": item_name,
+                        "本人チェック": "1" if checked else "0", "本人チェック日時": now if checked else "",
+                        "承認状態": "確認待ち" if checked else "未実施", "承認者": "", "承認日時": "", "コメント": comment
+                    }, ["職員ID", "部署", "項目", "本人チェック", "本人チェック日時", "承認状態", "承認者", "承認日時", "コメント"])
+                    st.success("実施状況を保存しました。")
+                    st.rerun()
+
+    independence_items = TRAINING_INDEPENDENCE_ITEMS.get(dept, [])
+    if independence_items:
+        st.divider()
+        _render_independence_list(uid, dept, independence_items)
+    if not mine.empty and str(mine.iloc[-1].get("コメント", "")).strip():
+        st.info(f"教育者からのコメント：{mine.iloc[-1]['コメント']}")
+
+def render_training_approval_queue():
+    """ログイン済みの先輩薬剤師向け承認キュー。新人・ゲストは承認不可。"""
+    user = st.session_state.get("user", {})
+    role = str(user.get("role", "一般"))
+    if str(user.get("id", "guest")) == "guest" or any(x in role for x in ["新人", "新採", "研修生"]):
+        st.error("業務の承認は先輩薬剤師のみ利用できます。")
+        return
+    st.title("📝 新人の業務実施確認")
+    item_cols = ["職員ID", "部署", "項目", "本人チェック", "本人チェック日時", "承認状態", "承認者", "承認日時", "コメント"]
+    records = _training_read_table(TRAINING_ITEM_PROGRESS_PATH, item_cols)
+    pending = records[(records["本人チェック"].astype(str) == "1") & (records["承認状態"].astype(str).isin(["確認待ち", "差し戻し"]))]
+    if pending.empty:
+        st.success("現在、承認待ちの業務はありません。")
+        return
+    opts = {}
+    for ix, r in pending.iterrows():
+        label = f"{r['職員ID']}｜{r['部署']}｜{r['項目']}｜提出 {r['本人チェック日時']}"
+        opts[label] = ix
+    selected = st.selectbox("確認する業務", list(opts.keys()), key="training_approval_select_shared")
+    rec = pending.loc[opts[selected]]
+    st.write(f"新人ID：{rec['職員ID']}　／　部署：{rec['部署']}")
+    st.write(f"本人コメント：{rec['コメント'] or 'なし'}")
+    decision_comment = st.text_area("確認コメント", key="training_approval_comment_shared")
+    c1, c2 = st.columns(2)
+    with c1: approve = st.button("承認する", type="primary", width="stretch", key="training_approve_shared")
+    with c2: reject = st.button("差し戻す", width="stretch", key="training_reject_shared")
+    if approve or reject:
+        now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        records.loc[opts[selected], "承認状態"] = "承認済み" if approve else "差し戻し"
+        records.loc[opts[selected], "承認者"] = str(user.get("name", "先輩薬剤師"))
+        records.loc[opts[selected], "承認日時"] = now
+        records.loc[opts[selected], "コメント"] = decision_comment
+        records.to_csv(TRAINING_ITEM_PROGRESS_PATH, index=False, encoding="utf_8_sig")
+        if "github_sync_engine" in globals(): github_sync_engine(TRAINING_ITEM_PROGRESS_PATH, mode="upload")
+        st.success("承認しました。" if approve else "差し戻しました。")
+        st.rerun()
+
+
+def show_training_educator():
+    """教育担当者・先輩向け：新人の現在期間と業務承認を管理する。"""
+    user = st.session_state.get("user", {})
+    programs = _training_read_json()
+    positions = _training_read_positions()
+    st.title("🎓 教育プログラム管理")
+    if os.path.exists(LOGIN_CSV):
+        try:
+            all_users = read_master_csv(LOGIN_CSV, encoding="utf_8_sig").fillna("")
+        except Exception:
+            all_users = pd.DataFrame(columns=["id", "name", "role"])
+    else:
+        all_users = pd.DataFrame(columns=["id", "name", "role"])
+    for col in ["role", "id", "name"]:
+        if col not in all_users.columns: all_users[col] = ""
+    learners = all_users[all_users["role"].astype(str).str.contains("新人|新採|研修生", na=False)]
+    tabs = st.tabs(["👥 新人の現在期間・独り立ち状況", "📝 業務の承認", "🗓️ 期間の設定"])
+    with tabs[0]:
+        if not learners.empty:
+            st.markdown("#### 新人別・教育状況一覧")
+            st.caption("現在期間・今期の目標・独り立ち業務を部署ごとに一覧できます。")
+            for _, learner in learners.iterrows():
+                uid = str(learner["id"])
+                st.markdown(f"**{learner['name']}さん**")
+                dept_cols = st.columns(max(1, min(3, len(programs))))
+                for i, (dept, prog) in enumerate(programs.items()):
+                    with dept_cols[i % len(dept_cols)]:
+                        _render_training_dept_snapshot(uid, dept, prog, positions, compact=True)
+            st.markdown("#### 新人ごとの教育プログラム詳細")
+            learner_options = {f"{r['name']}（{r['id']}）": str(r['id']) for _, r in learners.iterrows()}
+            selected_label = st.selectbox("詳細を表示する新人", list(learner_options.keys()), key="training_educator_detail_learner")
+            selected_uid = learner_options[selected_label]
+            selected_learner = learners[learners["id"].astype(str) == selected_uid].iloc[0]
+            st.caption(f"{selected_learner['name']}さんの教育プログラム")
+            for dept, prog in programs.items():
+                match = positions[(positions["職員ID"].astype(str) == selected_uid) & (positions["部署"] == dept)]
+                periods = prog.get("periods", [])
+                current_idx = 0
+                if not match.empty and periods:
+                    try: current_idx = max(0, min(int(match.iloc[-1]["現在期間"]), len(periods)-1))
+                    except (TypeError, ValueError): current_idx = 0
+                current_label = periods[current_idx] if periods else "未設定"
+                with st.expander(f"{dept}｜現在期間：{current_label}", expanded=False):
+                    _render_training_period_targets(selected_uid, dept, prog, positions, compact=False)
+                    st.divider()
+                    detail_rows = []
+                    for n, item in enumerate(prog.get("items", [])):
+                        name = str(item.get("name", f"項目{n+1}"))
+                        start_idx = _training_item_start(item)
+                        task_state = _training_item_state(selected_uid, dept, name)
+                        approval = str(task_state.get("承認状態", "未実施"))
+                        task_status = "独り立ち" if approval == "承認済み" else "ダブルチェック"
+                        detail_rows.append({"教育項目": name,
+                            "開始期間": periods[start_idx] if start_idx is not None and start_idx < len(periods) else "未設定",
+                            "状態": task_status,
+                            "目標": item.get("goal", ""),
+                            "詳細": item.get("details", "")})
+                    if detail_rows:
+                        st.dataframe(pd.DataFrame(detail_rows), hide_index=True, width="stretch")
+                    st.markdown("**独り立ち確認項目**")
+                    independence_rows = []
+                    for item_name in TRAINING_INDEPENDENCE_ITEMS.get(dept, []):
+                        independent, state = _training_independence_status(selected_uid, dept, item_name)
+                        status_label = "独り立ち" if independent else "ダブルチェック"
+                        independence_rows.append({"業務": item_name, "状態": status_label,
+                            "承認者": state.get("承認者", ""), "承認日時": state.get("承認日時", "")})
+                    if independence_rows:
+                        st.dataframe(pd.DataFrame(independence_rows), hide_index=True, width="stretch")
+        else: st.info("新人ユーザーが登録されていません。")
+    with tabs[1]:
+        render_training_approval_queue()
+    with tabs[2]:
+        if learners.empty or not programs:
+            st.info("新人または教育プログラムが登録されていません。")
+        else:
+            labels = {f"{r['name']}（{r['id']}）": str(r['id']) for _, r in learners.iterrows()}
+            learner_label = st.selectbox("新人を選択", list(labels.keys()), key="training_period_learner")
+            uid = labels[learner_label]
+            learner_name = str(learners[learners["id"].astype(str) == uid].iloc[0]["name"])
+            dept = st.selectbox("部署", list(programs.keys()), key="training_period_dept")
+            periods = programs[dept].get("periods", [])
+            if periods:
+                current_rows = positions[(positions["職員ID"].astype(str) == uid) & (positions["部署"] == dept)]
+                current_idx = 0
+                if not current_rows.empty:
+                    try: current_idx = max(0, min(int(current_rows.iloc[-1]["現在期間"]), len(periods)-1))
+                    except (TypeError, ValueError): current_idx = 0
+                selected_period = st.selectbox("現在期間", periods, index=current_idx, key="training_manual_period")
+                comment = st.text_input("変更理由・コメント（任意）", key="training_manual_period_comment")
+                if st.button("期間を保存", type="primary", width="stretch", key="training_manual_period_save"):
+                    new_idx = periods.index(selected_period)
+                    now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    old_period = periods[current_idx]
+                    new_row = {"職員ID": uid, "氏名": learner_name, "部署": dept, "現在期間": new_idx,
+                        "更新者": str(user.get("name", "教育担当者")), "更新日時": now, "コメント": comment}
+                    updated = positions[~((positions["職員ID"].astype(str) == uid) & (positions["部署"] == dept))]
+                    _training_save_positions(pd.concat([updated, pd.DataFrame([new_row])], ignore_index=True))
+                    _training_append_record(TRAINING_AUDIT_PATH, {"職員ID": uid, "氏名": learner_name, "部署": dept,
+                        "変更前": old_period, "変更後": selected_period, "更新者": new_row["更新者"],
+                        "更新日時": now, "コメント": comment},
+                        ["職員ID", "氏名", "部署", "変更前", "変更後", "更新者", "更新日時", "コメント"])
+                    st.success(f"{learner_name}さんの現在期間を{selected_period}に設定しました。")
+                    st.rerun()
+        st.caption("期間の更新は教育担当者が行います。評価①・②などの評価項目は表示・管理しません。")
+
 def show_checklist_menu():
     """📊 チェックリストのトップメニュー（部署選択）"""
     st.markdown("### 📊 部署別チェックリスト")
@@ -1034,38 +1657,38 @@ def show_checklist_menu():
 
     with col1:
         # 1. 調剤室
-        if st.button("💊 調剤室", use_container_width=True):
+        if st.button("💊 調剤室", width="stretch"):
             st.session_state['current_task_view'] = '調剤室業務'
             st.session_state['page'] = 'checklist_detail'
             st.rerun()
 
         # 3. DI室（設計中）
-        if st.button("ℹ️ DI室 (設計中)", use_container_width=True):
+        if st.button("ℹ️ DI室 (設計中)", width="stretch"):
             st.session_state['current_task_view'] = 'DI室'
             st.session_state['page'] = 'checklist_detail'
             st.rerun()
 
         # 5. ミキシングルーム
-        if st.button("🧪 ミキシングルーム", use_container_width=True):
+        if st.button("🧪 ミキシングルーム", width="stretch"):
             st.session_state['current_task_view'] = 'ミキシング'
             st.session_state['page'] = 'checklist_detail'
             st.rerun()
 
     with col2:
         # 2. 注射室
-        if st.button("💉 注射室", use_container_width=True):
+        if st.button("💉 注射室", width="stretch"):
             st.session_state['current_task_view'] = '注射室業務'
             st.session_state['page'] = 'checklist_detail'
             st.rerun()
 
         # 4. 製剤室（設計中）
-        if st.button("⚗️ 製剤室 (設計中)", use_container_width=True):
+        if st.button("⚗️ 製剤室 (設計中)", width="stretch"):
             st.session_state['current_task_view'] = '製剤室'
             st.session_state['page'] = 'checklist_detail'
             st.rerun()
 
         # 6. 麻薬
-        if st.button("🧪 麻薬", use_container_width=True):
+        if st.button("🧪 麻薬", width="stretch"):
             st.session_state['current_task_view'] = '麻薬'
             st.session_state['page'] = 'checklist_detail'
             st.rerun()
@@ -1133,9 +1756,9 @@ def show_progress_page():
     # --- スマホでも常に見える保存・戻る操作 ---
     action_col1, action_col2 = st.columns([2, 1])
     with action_col1:
-        save_progress_clicked = st.button("💾 進捗を保存", type="primary", use_container_width=True, key="main_save_progress_btn")
+        save_progress_clicked = st.button("💾 進捗を保存", type="primary", width="stretch", key="main_save_progress_btn")
     with action_col2:
-        back_progress_clicked = st.button("← 戻る", use_container_width=True, key="main_back_progress_btn")
+        back_progress_clicked = st.button("← 戻る", width="stretch", key="main_back_progress_btn")
 
     if back_progress_clicked:
         st.session_state['page'] = 'checklist'
@@ -1175,7 +1798,7 @@ def show_progress_page():
     with st.sidebar:
         st.markdown("---")
         # 1. 保存ボタン
-        if st.button("💾 保存して同期", type="primary", use_container_width=True, key="side_save_btn"):
+        if st.button("💾 保存して同期", type="primary", width="stretch", key="side_save_btn"):
             # --- 保存ロジック（日付処理を削除） ---
             new_rows = []
 
@@ -1229,12 +1852,12 @@ def show_progress_page():
             st.rerun()
 
         # 2. 戻るボタン
-        if st.button("← 戻る", use_container_width=True, key="side_back_btn"):
+        if st.button("← 戻る", width="stretch", key="side_back_btn"):
             st.session_state['page'] = 'checklist'
             st.rerun()
 
         # 3. メインメニューへ
-        if st.button("🏠 メインメニューへ", use_container_width=True, key="side_main_btn"):
+        if st.button("🏠 メインメニューへ", width="stretch", key="side_main_btn"):
             st.session_state['page'] = 'main'
             st.rerun()
 # ==========================================
@@ -1250,6 +1873,7 @@ def show_mentor_page():
         [
             "👥 新人進捗ダッシュボード",
             "📊 全員比較マトリックス",
+            "🗺️ 教育プログラム管理",
             "⚙️ マスターデータ管理",
             "👤 ユーザー権限管理"
         ],
@@ -1257,7 +1881,7 @@ def show_mentor_page():
     )
 
     st.sidebar.divider()
-    if st.sidebar.button("🏠 メインメニューへ戻る", use_container_width=True):
+    if st.sidebar.button("🏠 メインメニューへ戻る", width="stretch"):
         # 画面を戻る際にモードをリセット
         st.session_state.master_mode = "list"
         st.session_state.page = "main"
@@ -1268,6 +1892,8 @@ def show_mentor_page():
         render_dashboard_view()
     elif menu == "📊 全員比較マトリックス":
         render_matrix_view()
+    elif menu == "🗺️ 教育プログラム管理":
+        show_training_educator()
     elif menu == "⚙️ マスターデータ管理":
         if st.session_state.get("master_mode") == "form":
             render_questions_form_editor()
@@ -1311,7 +1937,7 @@ def render_user_role_editor():
             )
         },
         hide_index=True,
-        use_container_width=True,
+        width="stretch",
         key="user_role_editor_table_secure"
     )
 
@@ -1320,7 +1946,7 @@ def render_user_role_editor():
     col_save, col_cancel = st.columns([1, 1])
 
     with col_save:
-        if st.button("💾 変更をローカルに保存", type="primary", use_container_width=True):
+        if st.button("💾 変更をローカルに保存", type="primary", width="stretch"):
             try:
                 # --- ① ローカルCSVに上書き保存 ---
                 # UI上で非表示にしている password 列もデータフレームには残っているので保持されます
@@ -1339,7 +1965,7 @@ def render_user_role_editor():
                 st.error(f"保存または同期中にエラーが発生しました: {e}")
 
     with col_cancel:
-        if st.button("🔄 キャンセル（再読み込み）", use_container_width=True):
+        if st.button("🔄 キャンセル（再読み込み）", width="stretch"):
             # 編集を破棄して最新のCSVデータを読み込み直す
             st.rerun()
 def render_dashboard_view():
@@ -1467,7 +2093,7 @@ def render_individual_detail(user, df_tasks_master):
                 # 未着手項目を1で補完
                 display_df = pd.merge(m_sub, u_sub, on='項目', how='left').fillna(1)
                 display_df['習得度'] = display_df['習得度'].astype(int)
-                st.dataframe(display_df, hide_index=True, use_container_width=True)  # width='stretch' の警告対策も兼ねて修正
+                st.dataframe(display_df, hide_index=True, width="stretch")  # width='stretch' の警告対策も兼ねて修正
 
     # --- T3: テスト結果 ---
     with t3:
@@ -1531,7 +2157,7 @@ def render_individual_detail(user, df_tasks_master):
             view_cols = ["最新回答日時", "小項目", "レベル", "問題文", "最新成績"]
             selected_event = st.dataframe(
                 res_df[view_cols],
-                use_container_width=True,
+                width="stretch",
                 height=350,
                 hide_index=True,
                 on_select="rerun",
@@ -1667,7 +2293,7 @@ def render_master_editor():
         with st.container(border=True):
             st.markdown("##### 📝 問題の作成・編集を効率化しませんか？")
             st.caption("大項目・小項目での絞り込みや、長文の解説入力がしやすい専用画面に切り替えます。")
-            if st.button("🚀 問題作成・編集専用フォームを起動", use_container_width=True, type="primary"):
+            if st.button("🚀 問題作成・編集専用フォームを起動", width="stretch", type="primary"):
                 st.session_state.master_mode = "form"
                 st.rerun()
         st.divider()
@@ -1721,7 +2347,7 @@ def render_master_editor():
             # 表の表示
             st.dataframe(
                 summary_table,
-                use_container_width=True,
+                width="stretch",
                 column_config={
                     "未添削": st.column_config.NumberColumn("🔴 未添削", format="%d 件"),
                     "添削中": st.column_config.NumberColumn("🟡 添削中", format="%d 件"),
@@ -1758,7 +2384,7 @@ def render_master_editor():
 
         edited_df = st.data_editor(
             df,
-            use_container_width=True,
+            width="stretch",
             num_rows="dynamic",
             hide_index=False,
             key=f"editor_{selected_label}",
@@ -2023,7 +2649,7 @@ def render_questions_form_editor():
     st.divider()
     btn_label = "💾 修正内容・添削状況を保存（上書き）" if mode == "✏️ 既存問題の修正" else "🚀 新規問題を登録"
 
-    if st.button(btn_label, type="primary", use_container_width=True):
+    if st.button(btn_label, type="primary", width="stretch"):
         if not question_text:
             st.error("問題文は必須です。")
         elif ref_mode == "新しく資料を登録" and not final_url:
@@ -2204,11 +2830,11 @@ def display_category_cards(main_cat, subs):
                     st.markdown(f"#### {name}")
                 with col2:
                     c1, c2, c3 = st.columns(3)
-                    if c1.button("✍ 練習", key=f"prac_{name}", use_container_width=True):
+                    if c1.button("✍ 練習", key=f"prac_{name}", width="stretch"):
                         run_quiz(name, mode="normal")
-                    if c2.button("🚀 テスト", key=f"test_{name}", use_container_width=True):
+                    if c2.button("🚀 テスト", key=f"test_{name}", width="stretch"):
                         open_test_settings(name)
-                    if c3.button("📊 進捗", key=f"prog_{name}", use_container_width=True):
+                    if c3.button("📊 進捗", key=f"prog_{name}", width="stretch"):
                         st.session_state['current_task_view'] = name
                         st.session_state['page'] = 'progress_view'
                         st.rerun()
@@ -2216,7 +2842,7 @@ def display_category_cards(main_cat, subs):
         # 薬剤と疾患：グリッドと総合問題
         with st.container(border=True):
             st.markdown("#### 全範囲からランダムに挑戦")
-            if st.button(f"🔥 {main_cat} 総合テストを開始", type="primary", use_container_width=True):
+            if st.button(f"🔥 {main_cat} 総合テストを開始", type="primary", width="stretch"):
                 run_quiz(main_cat, mode="normal")
 
         st.write("分野別に学習する：")
@@ -2226,7 +2852,7 @@ def display_category_cards(main_cat, subs):
                 # カードのようなデザインにするために border=True を使用
                 with st.container(border=True):
                     st.write(f"**{name}**")
-                    if st.button("開始", key=f"cat_{name}", use_container_width=True):
+                    if st.button("開始", key=f"cat_{name}", width="stretch"):
                         run_quiz(name, mode="normal")
 def run_quiz(category, mode="normal"):
     """
@@ -2255,7 +2881,7 @@ def show_test_settings_dialog(category_name):
 
     st.divider()
 
-    if st.button("テスト開始！", type="primary", use_container_width=True):
+    if st.button("テスト開始！", type="primary", width="stretch"):
         # テスト用の設定をセッションに格納
         st.session_state.quiz_mode = "test"
         st.session_state.test_target = category_name
@@ -2556,9 +3182,9 @@ def display_answer_ui(q):
     # 1. 〇×問題
     if q_type == "〇×問題":
         cols = st.columns(2)
-        if cols[0].button("⭕ 〇", use_container_width=True, key=f"btn_true_{current_idx}"):
+        if cols[0].button("⭕ 〇", width="stretch", key=f"btn_true_{current_idx}"):
             process_answer("〇", correct_data, q)
-        if cols[1].button("❌ ×", use_container_width=True, key=f"btn_false_{current_idx}"):
+        if cols[1].button("❌ ×", width="stretch", key=f"btn_false_{current_idx}"):
             process_answer("×", correct_data, q)
 
     # 2. 4択問題
@@ -2571,7 +3197,7 @@ def display_answer_ui(q):
             # 修正ポイント：
             # user_ans(第1引数) には判定用の「番号(1-4)」を渡す
             # display_ans_text(追加引数) には保存用の「文章」を渡す
-            if st.button(f"{i + 1}. {choice}", use_container_width=True, key=f"btn_choice_{current_idx}_{i}"):
+            if st.button(f"{i + 1}. {choice}", width="stretch", key=f"btn_choice_{current_idx}_{i}"):
                 process_answer(str(i + 1), correct_data, q, display_ans_text=choice)
 
     # 3. 記述問題
@@ -2624,7 +3250,7 @@ def display_feedback(q):
 
         st.caption(f"作成者: {author}")
 
-    if st.button("次の問題へ ➔", type="primary", use_container_width=True):
+    if st.button("次の問題へ ➔", type="primary", width="stretch"):
         st.session_state.current_index += 1
         st.session_state.show_feedback = False
         st.session_state.show_self_check = False
@@ -2687,7 +3313,7 @@ def show_result_screen():
             st.error(f"😭 **不合格...** 合格ラインは {pass_line}% です。")
 
     st.divider()
-    if st.button("メニューへ戻る", type="primary", use_container_width=True):
+    if st.button("メニューへ戻る", type="primary", width="stretch"):
         st.session_state.test_recorded = False  # フラグをリセット
         if quiz_gained_exp > 0:
             u_id = st.session_state.get("user", {}).get("id", "guest")
@@ -3067,7 +3693,7 @@ def render_post_form(u_name, u_id, u_role, MASTER_CSV, USER_CSV):
         is_anon = c1.checkbox("匿名で投稿する")
         is_public = c2.checkbox("全体に公開する", value=True)
 
-        if st.form_submit_button("🚀 投稿する", use_container_width=True):
+        if st.form_submit_button("🚀 投稿する", width="stretch"):
             if title and content:
                 save_message(title, content, msg_type, is_anon, is_public, u_name, u_id, MASTER_CSV, USER_CSV)
                 st.session_state.temp_title = ""
@@ -3124,7 +3750,7 @@ def show_message_hub():
         st.markdown("### 📂 表示フィルター")
         f_cat = st.radio("カテゴリー選択", ["すべて", "お知らせ", "質問", "要望", "異議"])
         st.divider()
-        # use_container_width -> width='stretch'
+        # Streamlitの新しいwidth指定に統一
         if st.button("➕ 新規メッセージ作成", type="primary", width='stretch'):
             st.session_state.forum_view = "post"
             st.rerun()
@@ -3671,11 +4297,11 @@ def show_kanbetsu_practice():
         target_med = parsed_handbook[curr_idx]
         st.info(f"現物確認中：**{target_med['name']}**")
         c1, c2, c3 = st.columns([1, 1.5, 1])
-        if c1.button("⬅️ 前へ", use_container_width=True) and curr_idx > 0:
+        if c1.button("⬅️ 前へ", width="stretch") and curr_idx > 0:
             st.session_state.target_med_idx -= 1
             st.rerun()
         c2.write(f"<center>{curr_idx + 1} / {len(parsed_handbook)}剤目</center>", unsafe_allow_html=True)
-        if c3.button("次へ ➡️", use_container_width=True) and curr_idx < len(parsed_handbook) - 1:
+        if c3.button("次へ ➡️", width="stretch") and curr_idx < len(parsed_handbook) - 1:
             st.session_state.target_med_idx += 1
             st.rerun()
 
@@ -3764,7 +4390,7 @@ def show_kanbetsu_practice():
                 total_error_cells += len(err_list)
                 mistake_log_details.append(f"Rp{i + 1}:{''.join(err_list)}")
 
-    if st.button("🏁 判定して記録を保存", use_container_width=True, type="primary"):
+    if st.button("🏁 判定して記録を保存", width="stretch", type="primary"):
         st.session_state.show_results = True
         log_entry = pd.DataFrame([{
             "timestamp": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
@@ -4117,7 +4743,7 @@ def show_tdm_simulation():
         x_max = st.slider("表示時間(h)", 24, 336, 120)
 
         # 【修正：計算ボタン】
-        if st.button("🚀 計算実行", use_container_width=True):
+        if st.button("🚀 計算実行", width="stretch"):
             # 1. エディタから最新のDataFrameを取得し、時間に同期させる
             st.session_state.dose_h = sync_time(st.session_state.current_dose_df)
             st.session_state.obs_h = sync_time(st.session_state.current_obs_df)
@@ -4209,7 +4835,7 @@ def show_tdm_simulation():
                                      marker=dict(color='red', size=12, symbol='x')))
 
         fig.update_layout(xaxis_title="時間 (h)", yaxis_title="濃度 (μg/mL)", template="plotly_white", height=600)
-        st.plotly_chart(fig, use_container_width=True)
+        st.plotly_chart(fig, width="stretch")
 
         if pk_bayes_final:
             st.subheader("📊 推定パラメータ比較")
@@ -4242,7 +4868,7 @@ def apply_pquest_theme():
     .stApp { background:var(--pq-bg); color:var(--pq-ink); }
     [data-testid="stHeader"] { background:rgba(245,248,247,.88); backdrop-filter:blur(14px); }
     [data-testid="stToolbar"] { right:1rem; }
-    .block-container { max-width:1440px; padding:1.4rem clamp(.8rem,2.5vw,2.3rem) 3.5rem; }
+    .block-container { max-width:1440px; padding:2.35rem clamp(.8rem,2.5vw,2.3rem) 3.5rem; }
     h1,h2,h3,h4 { color:var(--pq-ink); letter-spacing:-.035em; font-weight:800; }
     h1 { font-size:clamp(1.75rem,3vw,2.45rem); }
     h2 { font-size:clamp(1.35rem,2.2vw,1.8rem); }
@@ -4329,6 +4955,26 @@ def apply_pquest_theme():
     .pq-quick-text { color:#6a8179;font-size:.82rem;margin:0; }
     .pq-user-pill { display:inline-flex;align-items:center;gap:7px;padding:7px 11px;border-radius:999px;
       background:#e9f5f0;color:#155d4e;font-size:.8rem;font-weight:800; }
+    .pq-training-snapshot { box-sizing:border-box; width:100%; height:430px; min-height:430px; padding:14px 15px;
+      border:1px solid #d8e4df; border-radius:15px; background:var(--pq-card,#fff); margin:0 0 10px;
+      display:flex; flex-direction:column; gap:8px; }
+    .pq-training-head { display:flex; align-items:center; justify-content:space-between; gap:8px; padding-bottom:8px; border-bottom:1px solid #e5ece8; }
+    .pq-training-dept { font-weight:900; font-size:1rem; color:var(--pq-ink,#173d35); }
+    .pq-training-period { white-space:nowrap; border-radius:999px; padding:4px 10px; background:#eaf3ff; color:#245a91; font-size:.78rem; font-weight:850; }
+    .pq-training-target-title { font-size:.78rem; font-weight:900; color:#526a63; margin-top:1px; }
+    .pq-training-targets { min-height:60px; max-height:120px; overflow:auto; font-size:.78rem; line-height:1.45; }
+    .pq-training-goal { padding:2px 0; overflow-wrap:anywhere; }
+    .pq-training-empty { color:#87958f; font-size:.78rem; }
+    .pq-training-counts { display:flex; flex-wrap:wrap; gap:6px; padding-top:7px; border-top:1px solid #e5ece8; font-size:.76rem; font-weight:900; }
+    .pq-training-green { color:#16834a; }
+    .pq-training-red { color:#c62828; }
+    .pq-training-status-list { display:grid; grid-template-columns:1fr; gap:4px; overflow-y:auto; min-height:0; padding-right:2px; }
+    .pq-training-status { display:flex; justify-content:space-between; align-items:flex-start; gap:8px; padding:4px 7px; border-radius:7px; font-size:.75rem; line-height:1.35; }
+    .pq-training-status span { overflow-wrap:anywhere; }
+    .pq-training-status b { white-space:nowrap; flex-shrink:0; }
+    .pq-training-status.is-independent { background:#edf8f1; color:#16834a; }
+    .pq-training-status.is-double { background:#fff0f0; color:#c62828; }
+    @media(max-width:700px) { .pq-training-snapshot { height:auto; min-height:0; } .pq-training-targets { max-height:none; } .pq-training-status-list { overflow:visible; } }
     /* Responsive layout: Streamlit columns become comfortable full-width blocks on phones. */
     [data-testid="stHorizontalBlock"] { gap:clamp(.55rem,1.3vw,1rem); }
     @media(max-width:1100px) {
@@ -4343,7 +4989,7 @@ def apply_pquest_theme():
       }
     }
     @media(max-width:700px) {
-      .block-container { padding:.7rem .65rem 7.2rem; }
+      .block-container { padding:1.35rem .65rem 7.2rem; }
       [data-testid="stHorizontalBlock"] { flex-wrap:wrap; }
       [data-testid="stHorizontalBlock"] > [data-testid="column"] {
         min-width:100%!important;width:100%!important;flex:1 1 100%!important;
@@ -4391,6 +5037,7 @@ def render_global_navigation(current_page, is_guest=False, role="一般", user=N
             ("📝", "問題演習", "quiz"),
             ("📊", "学習履歴・復習", "review"),
             ("☑️", "実務チェックリスト", "checklist"),
+            ("🗺️", "新人教育プログラム", "training_map"),
             ("📔", "おまとめノート", "diary"),
         ]),
         ("実践・情報", [
@@ -4400,6 +5047,8 @@ def render_global_navigation(current_page, is_guest=False, role="一般", user=N
             ("🔎", "統合検索", "search"),
         ]),
     ]
+    if not is_guest:
+        nav_groups.append(("新人育成", [("📝", "新人業務の承認", "training_approvals")]))
     if privileged:
         nav_groups.append(("管理・育成", [
             ("🎓", "教育ダッシュボード", "mentor_dashboard"),
@@ -4431,7 +5080,7 @@ def render_global_navigation(current_page, is_guest=False, role="一般", user=N
                 if st.button(
                     f"{icon}  {label}" + ("  ·" if is_active else ""),
                     key=f"pq_nav_{page_id}",
-                    use_container_width=True,
+                    width="stretch",
                     type="primary" if is_active else "secondary"
                 ):
                     st.session_state["page"] = page_id
@@ -4442,7 +5091,7 @@ def render_global_navigation(current_page, is_guest=False, role="一般", user=N
                     st.rerun()
         st.divider()
         st.caption("P-Quest · Pharmacy Learning")
-        if st.button("🚪 ログアウト", key="pq_nav_logout", use_container_width=True):
+        if st.button("🚪 ログアウト", key="pq_nav_logout", width="stretch"):
             st.session_state.clear()
             st.rerun()
 
@@ -4450,17 +5099,17 @@ def render_global_navigation(current_page, is_guest=False, role="一般", user=N
 def render_mobile_navigation(current_page, is_guest=False):
     """スマホ用の固定ボトムナビ。主要画面へワンタップで移動できる。"""
     if is_guest:
-        items = [("🏠\nホーム", "main"), ("📝\n問題演習", "quiz"), ("🔎\n検索", "search"), ("☰\nその他", "more")]
+        items = [("🏠\nホーム", "main"), ("📝\n問題演習", "quiz"), ("🔎\n検索", "search"), ("☰\nメニュー", "more")]
     else:
-        items = [("🏠\nホーム", "main"), ("📝\n問題演習", "quiz"), ("☑️\nチェック", "checklist"), ("📊\n学習履歴", "review"), ("☰\nその他", "more")]
+        items = [("🏠\nホーム", "main"), ("📝\n問題演習", "quiz"), ("🎓\n教育", "training_map"), ("☑️\nチェック", "checklist"), ("☰\nメニュー", "more")]
     with st.container(key="pq_mobile_nav"):
         cols = st.columns(len(items), gap="small")
         for col, (label, page_id) in zip(cols, items):
             with col:
                 active = (current_page == page_id
                       or (page_id == "checklist" and current_page == "checklist_detail")
-                      or (page_id == "more" and current_page in {"study", "meeting", "diary", "simulation", "board", "search", "mentor_dashboard", "mentor_matrix", "mentor_users", "master_editor"}))
-                if st.button(label, key=f"pq_mobile_{page_id}", use_container_width=True,
+                      or (page_id == "more" and current_page in {"study", "meeting", "diary", "simulation", "board", "search", "mentor", "mentor_dashboard", "mentor_matrix", "mentor_users", "master_editor", "training_approvals"}))
+                if st.button(label, key=f"pq_mobile_{page_id}", width="stretch",
                              type="primary" if active else "secondary"):
                     st.session_state["page"] = page_id
                     if page_id == "main":
@@ -4478,6 +5127,8 @@ def show_more_page(is_guest=False, role="一般"):
         ]
     else:
         items = [
+            ("🗺️", "新人教育プログラム", "部署ごとの現在期間と業務目標・独り立ち状況を確認", "training_map"),
+            ("📝", "新人業務の承認", "新人から提出された業務を確認・承認", "training_approvals"),
             ("📔", "おまとめノート", "学んだことや気づきを記録", "diary"),
             ("🧪", "シミュレーション", "持参薬鑑別・レジメン監査・TDM", "simulation"),
             ("📚", "資料ライブラリ", "マニュアルや学習資料を確認", "study"),
@@ -4486,19 +5137,19 @@ def show_more_page(is_guest=False, role="一般"):
         ]
     if not is_guest and any(r in str(role) for r in ["管理者", "教育係", "メンター"]):
         items.extend([
-            ("🎓", "教育ダッシュボード", "職員の学習状況を確認", "mentor_dashboard"),
+            ("🎓", "教育ダッシュボード", "新人の期間位置・習得状況を確認して管理", "mentor_dashboard"),
             ("⚙️", "マスター管理", "問題やマスターを管理", "master_editor"),
         ])
     for icon, title, desc, page_id in items:
         with st.container(border=True):
             st.markdown(f"**{icon} {title}**")
             st.caption(desc)
-            if st.button(f"{title}を開く →", key=f"pq_more_{page_id}", use_container_width=True):
+            if st.button(f"{title}を開く →", key=f"pq_more_{page_id}", width="stretch"):
                 st.session_state["page"] = page_id
                 if page_id == "master_editor":
                     st.session_state.master_mode = "list"
                 st.rerun()
-    if st.button("🚪 ログアウト", key="pq_more_logout", use_container_width=True):
+    if st.button("🚪 ログアウト", key="pq_more_logout", width="stretch"):
         st.session_state.clear()
         st.rerun()
 
@@ -4510,7 +5161,7 @@ def render_home_card(icon, title, description, page_id, tag=""):
         st.markdown(f"<div class='pq-card-desc'>{description}</div>", unsafe_allow_html=True)
         if tag:
             st.markdown(f"<div class='pq-card-meta'>{tag}</div>", unsafe_allow_html=True)
-        if st.button("この機能を開く  →", key=f"pq_home_{page_id}", use_container_width=True,
+        if st.button("この機能を開く  →", key=f"pq_home_{page_id}", width="stretch",
                      type="primary" if page_id == "quiz" else "secondary"):
             st.session_state["page"] = page_id
             if page_id == "master_editor":
@@ -4619,19 +5270,7 @@ def show_mentor_home_dashboard():
         unsafe_allow_html=True
     )
 
-    k1, k2, k3 = st.columns(3)
-    stat_items = [
-        ("育成対象者", f"{newcomers_count} 名", "登録されている新人薬剤師"),
-        ("平均進捗率", f"{avg_progress}%", "全カテゴリの習得状況"),
-        ("フォロー候補", f"{needs_attention} 名", "全体進捗25%未満"),
-    ]
-    for col, (label, value, help_text) in zip([k1, k2, k3], stat_items):
-        with col:
-            st.markdown(
-                f"<div class='pq-stat-card'><div class='pq-stat-label'>{label}</div>"
-                f"<div class='pq-stat-value'>{value}</div><div class='pq-stat-help'>{help_text}</div></div>",
-                unsafe_allow_html=True
-            )
+    render_training_home_progress(is_educator=True)
 
     st.markdown(
         "<div class='pq-section-head'><div><div class='pq-section-kicker'>NEWCOMER OVERVIEW</div>"
@@ -4647,22 +5286,6 @@ def show_mentor_home_dashboard():
         st.info("新人薬剤師がまだ登録されていません。")
     else:
         df_summary = pd.DataFrame(summaries)
-        display_cols = ["新人氏名", "全体進捗", "調剤室業務 進捗", "注射室業務 進捗", "DI室 進捗", "製剤室 進捗", "ミキシング 進捗", "麻薬 進捗"]
-        display_cols = [c for c in display_cols if c in df_summary.columns]
-        st.dataframe(
-            df_summary[display_cols],
-            hide_index=True,
-            use_container_width=True,
-            column_config={
-                "全体進捗": st.column_config.ProgressColumn("全体", format="%d%%", min_value=0, max_value=100),
-                "調剤室業務 進捗": st.column_config.ProgressColumn("調剤室", format="%d%%", min_value=0, max_value=100),
-                "注射室業務 進捗": st.column_config.ProgressColumn("注射室", format="%d%%", min_value=0, max_value=100),
-                "DI室 進捗": st.column_config.ProgressColumn("DI室", format="%d%%", min_value=0, max_value=100),
-                "製剤室 進捗": st.column_config.ProgressColumn("製剤室", format="%d%%", min_value=0, max_value=100),
-                "ミキシング 進捗": st.column_config.ProgressColumn("ミキシング", format="%d%%", min_value=0, max_value=100),
-                "麻薬 進捗": st.column_config.ProgressColumn("麻薬", format="%d%%", min_value=0, max_value=100),
-            }
-        )
 
         st.markdown("<div class='pq-section-head'><div><div class='pq-section-kicker'>FOLLOW-UP</div>"
                     "<div class='pq-section-title'>新人ごとの詳細を確認</div></div></div>",
@@ -4670,11 +5293,7 @@ def show_mentor_home_dashboard():
         names = [x["新人氏名"] for x in summaries]
         selected_name = st.selectbox("詳細を確認する新人", names, key="pq_mentor_newcomer_select")
         selected_person = next(x for x in summaries if x["新人氏名"] == selected_name)
-        detail_cols = st.columns(3)
-        detail_cols[0].metric("全体進捗", f"{selected_person['全体進捗']}%")
-        detail_cols[1].metric("最も進んでいるカテゴリ", f"{max((selected_person.get(c + ' 進捗', 0), c) for c in ['調剤室業務','注射室業務','DI室','製剤室','ミキシング','麻薬'])[1]}")
-        detail_cols[2].metric("要フォロー判定", "確認推奨" if selected_person["全体進捗"] < 25 else "通常確認")
-        if st.button("この新人の詳細記録を開く", type="primary", use_container_width=True, key="pq_open_newcomer_detail"):
+        if st.button("この新人の詳細記録を開く", type="primary", width="stretch", key="pq_open_newcomer_detail"):
             st.session_state.target_user = selected_person
             st.session_state.show_detail = True
             st.session_state["pq_show_newcomer_detail"] = True
@@ -4737,6 +5356,8 @@ def show_main_menu():
         unsafe_allow_html=True
     )
 
+    render_training_home_progress(is_educator=False)
+
     stat_cols = st.columns(3)
     remaining_exp = max(0, 1000 - int(exp))
     stat_cards = [
@@ -4757,7 +5378,7 @@ def show_main_menu():
                 "<div class='pq-quick-title'>今日の学習を始めましょう</div>"
                 "<p class='pq-quick-text'>問題演習から始めると、苦手分野や復習したい内容を見つけやすくなります。</p></div>",
                 unsafe_allow_html=True)
-    if st.button("📝  問題演習を始める", key="pq_start_learning", type="primary", use_container_width=True):
+    if st.button("📝  問題演習を始める", key="pq_start_learning", type="primary", width="stretch"):
         st.session_state["page"] = "quiz"
         st.rerun()
 
@@ -4861,6 +5482,15 @@ def main():
             st.error("ゲストモードではチェックリスト機能は利用できません。")
         else:
             show_checklist_menu()  # 部署選択画面（5つのボタンがある画面）
+
+    elif current_page == 'training_map':
+        show_training_map()
+
+    elif current_page == 'training_approvals':
+        if not st.session_state.get('is_guest', False):
+            render_training_approval_queue()
+        else:
+            st.error('ゲストモードでは利用できません。')
 
     elif current_page == 'checklist_detail':
         show_progress_page()  # 個別の習得度入力画面（調剤室 or 注射室）
