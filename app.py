@@ -882,6 +882,253 @@ def calculate_user_stats(u_id):
 #　ゲスト画面
 # ==========================================
 # ==========================================
+# ホーム通知
+# ==========================================
+# 通知イベント本体と、ユーザーごとの既読状態を分離して管理する
+NOTIFICATION_EVENTS_CSV = "assets/spread_data/notification_events.csv"
+NOTIFICATION_READS_CSV = "assets/spread_data/notification_reads.csv"
+LEGACY_NOTIFICATION_CSV = "assets/spread_data/notifications.csv"  # 旧データ移行用
+NOTIFICATION_EVENT_COLUMNS = ["ID", "日時", "送信者ID", "送信者名", "種別", "対象者ID", "対象者", "タイトル", "内容", "遷移先", "関連ID"]
+NOTIFICATION_READ_COLUMNS = ["通知ID", "宛先ID", "既読", "既読日時"]
+
+def _ensure_notification_storage():
+    """初回起動時に通知CSVを自動生成し、旧notifications.csvがあれば一度だけ移行する。"""
+    os.makedirs(os.path.dirname(NOTIFICATION_EVENTS_CSV), exist_ok=True)
+    if not os.path.exists(NOTIFICATION_EVENTS_CSV):
+        pd.DataFrame(columns=NOTIFICATION_EVENT_COLUMNS).to_csv(NOTIFICATION_EVENTS_CSV, index=False, encoding="utf_8_sig")
+    if not os.path.exists(NOTIFICATION_READS_CSV):
+        pd.DataFrame(columns=NOTIFICATION_READ_COLUMNS).to_csv(NOTIFICATION_READS_CSV, index=False, encoding="utf_8_sig")
+    events = pd.read_csv(NOTIFICATION_EVENTS_CSV, encoding="utf_8_sig").fillna("")
+    reads = pd.read_csv(NOTIFICATION_READS_CSV, encoding="utf_8_sig").fillna("")
+    for c in NOTIFICATION_EVENT_COLUMNS:
+        if c not in events.columns: events[c] = ""
+    for c in NOTIFICATION_READ_COLUMNS:
+        if c not in reads.columns: reads[c] = ""
+    # 旧形式は通知IDが宛先ごとに異なる行として保存されているため、行単位で移行
+    if os.path.exists(LEGACY_NOTIFICATION_CSV) and not st.session_state.get("notification_legacy_migrated", False):
+        try:
+            legacy = pd.read_csv(LEGACY_NOTIFICATION_CSV, encoding="utf_8_sig").fillna("")
+            known_event_ids = set(events["ID"].astype(str))
+            known_reads = set(zip(reads["通知ID"].astype(str), reads["宛先ID"].astype(str)))
+            for _, old in legacy.iterrows():
+                old_id = str(old.get("ID", ""))
+                recipient = str(old.get("宛先ID", ""))
+                if not old_id: continue
+                if old_id not in known_event_ids:
+                    events.loc[len(events)] = {"ID": old_id, "日時": old.get("日時", ""), "送信者ID": "", "送信者名": "",
+                        "種別": old.get("種別", ""), "対象者ID": "", "対象者": old.get("対象者", ""),
+                        "タイトル": old.get("タイトル", ""), "内容": old.get("内容", ""),
+                        "遷移先": old.get("遷移先", ""), "関連ID": old.get("関連ID", "")}
+                    known_event_ids.add(old_id)
+                key = (old_id, recipient)
+                if recipient and key not in known_reads:
+                    reads.loc[len(reads)] = {"通知ID": old_id, "宛先ID": recipient,
+                        "既読": "1" if str(old.get("既読", "0")) == "1" else "0", "既読日時": ""}
+                    known_reads.add(key)
+            events[NOTIFICATION_EVENT_COLUMNS].to_csv(NOTIFICATION_EVENTS_CSV, index=False, encoding="utf_8_sig")
+            reads[NOTIFICATION_READ_COLUMNS].to_csv(NOTIFICATION_READS_CSV, index=False, encoding="utf_8_sig")
+            st.session_state.notification_legacy_migrated = True
+        except Exception as e:
+            print(f"旧通知データの移行に失敗しました: {e}")
+    return events[NOTIFICATION_EVENT_COLUMNS], reads[NOTIFICATION_READ_COLUMNS]
+
+def _notification_sync(path, mode):
+    try:
+        github_sync_engine(path, mode=mode)
+    except Exception as e:
+        print(f"通知CSVの同期に失敗しました ({path}): {e}")
+
+def _notification_recipients(event_type, sender_id=None):
+    """イベント種別に応じた通知先IDを返す。"""
+    recipients = []
+    try:
+        if os.path.exists(LOGIN_CSV):
+            users = pd.read_csv(LOGIN_CSV, encoding="utf_8_sig").fillna("")
+            if {"id", "role"}.issubset(users.columns):
+                roles = users["role"].astype(str)
+                if event_type in ["おまとめノート", "チェックリスト更新", "業務経験申請"]:
+                    mask = roles.str.contains("管理者|教育係|メンター", regex=True, na=False)
+                elif event_type in ["業務経験承認", "業務経験差し戻し"]:
+                    mask = users["id"].astype(str) == str(sender_id)
+                else:
+                    mask = users["id"].astype(str) != str(sender_id)
+                recipients = users.loc[mask, "id"].astype(str).tolist()
+    except Exception as e:
+        print(f"通知先の取得に失敗しました: {e}")
+    return list(dict.fromkeys(x for x in recipients if x and x != "guest"))
+
+def create_home_notifications(event_type, title, content, sender_id=None, sender_name="", target_id=None, target_name=None):
+    """通知イベントを1件保存し、宛先ごとの未読行を既読管理CSVへ保存する。"""
+    recipients = _notification_recipients(event_type, sender_id)
+    if not recipients: return
+    events, reads = _ensure_notification_storage()
+    now = datetime.datetime.now()
+    event_id = now.strftime("%Y%m%d%H%M%S%f") + "_" + str(sender_id or "system")
+    person_name = str(target_name or sender_name or "")
+    destination = "board" if event_type in ["掲示板", "問題の疑義"] else ("diary" if event_type == "おまとめノート" else "checklist")
+    event = {"ID": event_id, "日時": now.strftime("%Y-%m-%d %H:%M:%S"), "送信者ID": str(sender_id or ""),
+             "送信者名": str(sender_name or ""), "種別": event_type, "対象者ID": str(target_id or sender_id or ""),
+             "対象者": person_name, "タイトル": title, "内容": content, "遷移先": destination,
+             "関連ID": str(target_id or "") if destination == "board" else ""}
+    events = pd.concat([events, pd.DataFrame([event])], ignore_index=True)
+    new_reads = [{"通知ID": event_id, "宛先ID": str(r), "既読": "0", "既読日時": ""} for r in recipients]
+    reads = pd.concat([reads, pd.DataFrame(new_reads)], ignore_index=True)
+    events[NOTIFICATION_EVENT_COLUMNS].to_csv(NOTIFICATION_EVENTS_CSV, index=False, encoding="utf_8_sig")
+    reads[NOTIFICATION_READ_COLUMNS].to_csv(NOTIFICATION_READS_CSV, index=False, encoding="utf_8_sig")
+    _notification_sync(NOTIFICATION_EVENTS_CSV, "upload")
+    _notification_sync(NOTIFICATION_READS_CSV, "upload")
+
+def _sync_existing_forum_posts_to_notifications():
+    """既存forum_master.csvの投稿を通知イベントへ取り込み、宛先別の未読行を作成する。
+
+    投稿IDを通知IDに含めるため、再実行しても同じ投稿を重複登録しない。
+    公開投稿は投稿者以外の職員へ、非公開投稿は教育者のみへ通知する。
+    """
+    forum_path = "assets/spread_data/forum_master.csv"
+    try:
+        if not st.session_state.get("forum_notice_source_synced", False):
+            _notification_sync(forum_path, "download")
+            st.session_state.forum_notice_source_synced = True
+        if not os.path.exists(forum_path):
+            return
+        events, reads = _ensure_notification_storage()
+        forum = pd.read_csv(forum_path, encoding="utf_8_sig").fillna("")
+        required = ["ID", "日時", "ユーザー", "ユーザーID", "タイトル", "内容", "回答", "ステータス", "公開フラグ"]
+        if not set(required).issubset(forum.columns):
+            return
+        known_ids = set(events["ID"].astype(str))
+        known_reads = set(zip(reads["通知ID"].astype(str), reads["宛先ID"].astype(str)))
+        login_users = pd.DataFrame()
+        if os.path.exists(LOGIN_CSV):
+            login_users = pd.read_csv(LOGIN_CSV, encoding="utf_8_sig").fillna("")
+        educator_ids = []
+        if not login_users.empty and {"id", "role"}.issubset(login_users.columns):
+            educator_mask = login_users["role"].astype(str).str.contains("管理者|教育係|メンター", regex=True, na=False)
+            educator_ids = login_users.loc[educator_mask, "id"].astype(str).tolist()
+
+        for _, post in forum.iterrows():
+            post_id = str(post.get("ID", "")).strip()
+            if not post_id:
+                continue
+            event_id = f"forum_{post_id}"
+            author_id = str(post.get("ユーザーID", "")).strip()
+            is_public = str(post.get("公開フラグ", "")).strip() == "公開"
+            if is_public:
+                recipients = _notification_recipients("掲示板", author_id)
+            else:
+                recipients = [x for x in educator_ids if x and x != author_id]
+            if event_id not in known_ids:
+                title = str(post.get("タイトル", "掲示板投稿"))
+                content = f"投稿者：{post.get('ユーザー', '')}\n{post.get('内容', '')}"
+                answer = str(post.get("回答", "")).strip()
+                if answer:
+                    content += f"\n\n【回答】\n{answer}"
+                event = {
+                    "ID": event_id, "日時": str(post.get("日時", "")),
+                    "送信者ID": author_id, "送信者名": str(post.get("ユーザー", "")),
+                    "種別": "掲示板", "対象者ID": author_id,
+                    "対象者": str(post.get("ユーザー", "")),
+                    "タイトル": f"掲示板：{title}", "内容": content,
+                    "遷移先": "board", "関連ID": post_id
+                }
+                events = pd.concat([events, pd.DataFrame([event])], ignore_index=True)
+                known_ids.add(event_id)
+            for recipient in recipients:
+                key = (event_id, str(recipient))
+                if recipient and key not in known_reads:
+                    reads.loc[len(reads)] = {"通知ID": event_id, "宛先ID": str(recipient), "既読": "0", "既読日時": ""}
+                    known_reads.add(key)
+        events[NOTIFICATION_EVENT_COLUMNS].to_csv(NOTIFICATION_EVENTS_CSV, index=False, encoding="utf_8_sig")
+        reads[NOTIFICATION_READ_COLUMNS].to_csv(NOTIFICATION_READS_CSV, index=False, encoding="utf_8_sig")
+        _notification_sync(NOTIFICATION_EVENTS_CSV, "upload")
+        _notification_sync(NOTIFICATION_READS_CSV, "upload")
+    except Exception as e:
+        print(f"既存掲示板投稿のお知らせ取り込みに失敗しました: {e}")
+
+def _load_user_notifications(uid):
+    """イベント本体と本人の既読状態を結合して返す。"""
+    if not st.session_state.get("notifications_synced", False):
+        _notification_sync(NOTIFICATION_EVENTS_CSV, "download")
+        _notification_sync(NOTIFICATION_READS_CSV, "download")
+        st.session_state.notifications_synced = True
+    events, reads = _ensure_notification_storage()
+    _sync_existing_forum_posts_to_notifications()
+    events, reads = _ensure_notification_storage()
+    mine_reads = reads[reads["宛先ID"].astype(str) == str(uid)].copy()
+    mine = events.merge(mine_reads[["通知ID", "宛先ID", "既読", "既読日時"]],
+                        left_on="ID", right_on="通知ID", how="inner")
+    return mine
+
+def _notification_unread_count(uid):
+    try:
+        mine = _load_user_notifications(uid)
+        return int((mine["既読"].astype(str) != "1").sum())
+    except Exception: return 0
+
+def render_home_notifications(show_list=False):
+    """ホームでは未読ポップアップ、一覧では既読・未読を切り替えて表示。"""
+    user = st.session_state.get("user", {})
+    uid = str(user.get("id", "guest"))
+    if uid == "guest": return
+    try:
+        mine = _load_user_notifications(uid)
+        if mine.empty:
+            if show_list: st.info("お知らせはありません。")
+            return
+        mine["既読"] = mine["既読"].astype(str)
+        unread = mine[mine["既読"] != "1"].copy().sort_values("日時", ascending=False)
+        shown_ids = set(st.session_state.get("popup_notification_ids", []))
+        new_rows = unread[~unread["ID"].astype(str).isin(shown_ids)]
+        if not new_rows.empty and st.session_state.get("page", "main") != "notifications":
+            latest = new_rows.iloc[0]
+            st.toast(f"🔔 {latest.get('タイトル', '新しいお知らせ')}", icon="📣")
+            shown_ids.update(new_rows["ID"].astype(str).tolist())
+            st.session_state["popup_notification_ids"] = list(shown_ids)
+        if not show_list: return
+        filter_label = st.radio("表示するお知らせ", ["すべて", "未読のみ", "既読のみ"], horizontal=True, key="notification_read_filter")
+        rows = mine[mine["既読"] != "1"].copy() if filter_label == "未読のみ" else (mine[mine["既読"] == "1"].copy() if filter_label == "既読のみ" else mine.copy())
+        rows = rows.sort_values("日時", ascending=False)
+        st.caption(f"未読 {len(unread)} 件 ／ 全 {len(mine)} 件")
+        if rows.empty:
+            st.info("該当するお知らせはありません。"); return
+        role = str(user.get("role", "一般"))
+        is_educator = any(x in role for x in ["管理者", "教育係", "メンター"])
+        if is_educator:
+            rows["対象者"] = rows["対象者"].replace("", "その他")
+            for person_name, group in rows.groupby("対象者", sort=False):
+                with st.expander(f"👤 {person_name}さん（{len(group)}件）", expanded=True):
+                    _render_notification_rows(mine, group)
+        else: _render_notification_rows(mine, rows)
+    except Exception as e:
+        st.warning(f"通知を読み込めませんでした: {e}")
+
+def _render_notification_rows(all_notifications, rows):
+    uid = str(st.session_state.get("user", {}).get("id", "guest"))
+    for _, row in rows.iterrows():
+        is_read = str(row.get("既読", "0")) == "1"
+        with st.container(border=True):
+            status = "既読" if is_read else "未読"
+            st.markdown(f"**{row.get('タイトル', '通知')}**　`{row.get('種別', '')}`　`{status}`")
+            st.caption(str(row.get("日時", "")))
+            st.write(str(row.get("内容", ""))[:300])
+            c1, c2 = st.columns([1, 4])
+            if not is_read and c1.button("既読にする", key=f"notice_read_{uid}_{row.get('ID')}"):
+                _, full_reads = _ensure_notification_storage()
+                mask = ((full_reads["通知ID"].astype(str) == str(row.get("ID"))) & (full_reads["宛先ID"].astype(str) == uid))
+                full_reads.loc[mask, "既読"] = "1"
+                full_reads.loc[mask, "既読日時"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                full_reads[NOTIFICATION_READ_COLUMNS].to_csv(NOTIFICATION_READS_CSV, index=False, encoding="utf_8_sig")
+                _notification_sync(NOTIFICATION_READS_CSV, "upload")
+                st.rerun()
+            if c2.button("内容を開く", key=f"notice_open_{uid}_{row.get('ID')}"):
+                destination = str(row.get("遷移先", "board"))
+                st.session_state["page"] = destination
+                if destination == "board":
+                    st.session_state["notification_target_post_id"] = str(row.get("関連ID", ""))
+                    st.session_state["forum_view"] = "list"
+                st.rerun()
+
+# ==========================================
 #　おまとめノート
 # ==========================================
 def show_diary_page():
@@ -980,6 +1227,11 @@ def show_diary_page():
 
                 # ローカル保存
                 df.to_csv(DIARY_CSV, index=False, encoding="utf_8_sig")
+
+                # 新人がおまとめノートを新規作成した場合、教育者へ通知
+                if any(r in u_role for r in ["新人", "新採", "研修生"]):
+                    create_home_notifications("おまとめノート", f"{u_name}さんがおまとめノートを記載しました",
+                                               f"記載日：{current_date}\n内容：{content[:180]}", sender_id=u_id, sender_name=u_name)
 
                 # --- GitHub同期実行 ---
                 with st.status("📥 クラウドへ同期中...") as status:
@@ -1373,6 +1625,10 @@ def _render_independence_list(uid, dept, items):
                             "職員ID": uid, "部署": dept, "項目": item_name, "本人チェック": "1",
                             "本人チェック日時": now, "承認状態": "確認待ち", "承認者": "", "承認日時": "", "コメント": ""
                         }, ["職員ID", "部署", "項目", "本人チェック", "本人チェック日時", "承認状態", "承認者", "承認日時", "コメント"])
+                        create_home_notifications("業務経験申請", f"{st.session_state.get('user', {}).get('name', '新人')}さんが業務経験を申請しました",
+                                                   f"部署：{dept}\n業務：{item_name}", sender_id=uid,
+                                                   sender_name=st.session_state.get('user', {}).get('name', ''), target_id=uid,
+                                                   target_name=st.session_state.get('user', {}).get('name', ''))
                         st.success("先輩薬剤師へ確認を依頼しました。")
                         st.rerun()
 
@@ -1486,6 +1742,9 @@ def show_training_map():
                         "本人チェック": "1" if checked else "0", "本人チェック日時": now if checked else "",
                         "承認状態": "確認待ち" if checked else "未実施", "承認者": "", "承認日時": "", "コメント": comment
                     }, ["職員ID", "部署", "項目", "本人チェック", "本人チェック日時", "承認状態", "承認者", "承認日時", "コメント"])
+                    create_home_notifications("業務経験申請", f"{user.get('name', '新人')}さんが業務経験を申請しました",
+                                               f"部署：{dept}\n業務：{item_name}", sender_id=uid,
+                                               sender_name=user.get("name", ""), target_id=uid, target_name=user.get("name", ""))
                     st.success("実施状況を保存しました。")
                     st.rerun()
 
@@ -1530,6 +1789,18 @@ def render_training_approval_queue():
         records.loc[opts[selected], "コメント"] = decision_comment
         records.to_csv(TRAINING_ITEM_PROGRESS_PATH, index=False, encoding="utf_8_sig")
         if "github_sync_engine" in globals(): github_sync_engine(TRAINING_ITEM_PROGRESS_PATH, mode="upload")
+        target_user = ""
+        try:
+            _users = pd.read_csv(LOGIN_CSV, encoding="utf_8_sig").fillna("")
+            _matched = _users[_users["id"].astype(str) == str(rec["職員ID"])]
+            if not _matched.empty:
+                target_user = str(_matched.iloc[0].get("name", ""))
+        except Exception:
+            pass
+        create_home_notifications("業務経験承認" if approve else "業務経験差し戻し",
+                                   f"{rec['部署']}の業務経験が{'承認' if approve else '差し戻し'}されました",
+                                   f"業務：{rec['項目']}\n確認者：{user.get('name', '教育者')}\nコメント：{decision_comment or 'なし'}",
+                                   sender_id=str(rec["職員ID"]), target_id=str(rec["職員ID"]), target_name=target_user)
         st.success("承認しました。" if approve else "差し戻しました。")
         st.rerun()
 
@@ -1781,6 +2052,12 @@ def show_progress_page():
         os.makedirs(os.path.dirname(PROG_PATH), exist_ok=True)
         df_save.to_csv(PROG_PATH, index=False, encoding="utf_8_sig")
         success = github_sync_engine(PROG_PATH, mode="upload")
+        _current_user = st.session_state.get("user", {})
+        if any(x in str(_current_user.get("role", "")) for x in ["新人", "新採", "研修生"]):
+            create_home_notifications("チェックリスト更新", f"{_current_user.get('name', '新人')}さんがチェックリストを更新しました",
+                                      f"更新カテゴリ：{name}\n進捗：{perc}%", sender_id=u_id,
+                                      sender_name=_current_user.get("name", ""), target_id=u_id,
+                                      target_name=_current_user.get("name", ""))
         new_level, _, _ = calculate_user_stats(u_id)
         if gained_exp > 0:
             st.session_state["home_exp_event"] = {
@@ -1832,6 +2109,12 @@ def show_progress_page():
 
             # GitHub同期（同期に失敗してもローカルのEXP・進捗は保持）
             success = github_sync_engine(PROG_PATH, mode="upload")
+            _current_user = st.session_state.get("user", {})
+            if any(x in str(_current_user.get("role", "")) for x in ["新人", "新採", "研修生"]):
+                create_home_notifications("チェックリスト更新", f"{_current_user.get('name', '新人')}さんがチェックリストを更新しました",
+                                          f"更新カテゴリ：{name}\n進捗：{perc}%", sender_id=u_id,
+                                          sender_name=_current_user.get("name", ""), target_id=u_id,
+                                          target_name=_current_user.get("name", ""))
             new_level, new_exp, _ = calculate_user_stats(u_id)
 
             if gained_exp > 0:
@@ -2187,7 +2470,7 @@ def render_individual_detail(user, df_tasks_master):
                     else:
                         st.warning("この問題はまだ解答されていません。")
 
-    if st.button("× 詳細を閉じる", width='stretch'):
+    if st.button("× 詳細を閉じる", width='stretch', key=f"close_individual_detail_{u_id}"):
         st.session_state.show_detail = False
         st.rerun()
 def render_matrix_view():
@@ -2829,15 +3112,11 @@ def display_category_cards(main_cat, subs):
                 with col1:
                     st.markdown(f"#### {name}")
                 with col2:
-                    c1, c2, c3 = st.columns(3)
+                    c1, c2 = st.columns(2)
                     if c1.button("✍ 練習", key=f"prac_{name}", width="stretch"):
                         run_quiz(name, mode="normal")
                     if c2.button("🚀 テスト", key=f"test_{name}", width="stretch"):
                         open_test_settings(name)
-                    if c3.button("📊 進捗", key=f"prog_{name}", width="stretch"):
-                        st.session_state['current_task_view'] = name
-                        st.session_state['page'] = 'progress_view'
-                        st.rerun()
     else:
         # 薬剤と疾患：グリッドと総合問題
         with st.container(border=True):
@@ -3219,16 +3498,30 @@ def display_answer_ui(q):
                 if c2.button("❌ 不正解にする", key=f"btn_ng_{current_idx}"):
                     process_answer(False, correct_data, q, is_written=True, written_text=st.session_state.temp_ans)
 def display_feedback(q):
-    """解説画面に『関連資料』へのリンクを表示"""
+    """正誤・正解・解説・疑義投稿を表示する。"""
     is_ok = st.session_state.last_result
-    explanation = q[6]  # 解説
-    ref_title = q[7]  # 資料タイトル
-    author = q[8]  # 作成者
+    correct_data = str(q[5]) if len(q) > 5 else ""
+    explanation = q[6] if len(q) > 6 else "解説は登録されていません。"
+    ref_title = q[7] if len(q) > 7 else ""
+    author = q[8] if len(q) > 8 else ""
+    q_type = str(q[2]) if len(q) > 2 else ""
 
     if is_ok:
         st.success("🎉 **正解です！**")
     else:
         st.error("⚡ **不正解...**")
+
+    # 4択は正解番号を選択肢本文に変換して表示
+    answer_display = correct_data.split("|")[0].strip()
+    if "4択問題" in q_type:
+        parts = correct_data.split("|")
+        if len(parts) >= 5:
+            try:
+                answer_index = int(parts[0].strip()) - 1
+                if 0 <= answer_index < 4:
+                    answer_display = f"{answer_index + 1}. {parts[answer_index + 1]}"
+            except (TypeError, ValueError):
+                pass
 
     question_exp = int(st.session_state.get("last_question_gained_exp", 0))
     if question_exp > 0:
@@ -3237,24 +3530,44 @@ def display_feedback(q):
         st.caption("ゲストモードでは経験値は加算されません。")
 
     with st.container(border=True):
+        st.markdown(f"**【正解】**\n\n{answer_display}")
+        st.divider()
         st.markdown(f"**【解説】**\n\n{explanation}")
-
-        # 資料タイトルがある場合、ライブラリへの導線を表示
         if ref_title:
             st.info(f"📚 **関連資料:** {ref_title}")
             if st.button("📖 この資料を確認する"):
-                # 資料ページへ飛ぶための準備（実装は後ほど調整可能）
                 st.session_state.selected_material_title = ref_title
                 st.session_state.page = "study"
                 st.rerun()
+        if author:
+            st.caption(f"作成者: {author}")
 
-        st.caption(f"作成者: {author}")
+    # 問題に疑義・不明点がある場合は、そのまま掲示板へ投稿できる
+    with st.expander("💬 この問題に疑義・確認したいことがある場合", expanded=False):
+        doubt_text = st.text_area("疑義・確認したい内容", key=f"quiz_doubt_{st.session_state.get('current_index', 0)}",
+                                  placeholder="どの部分に疑問があるか、理由や根拠も含めて記入してください。")
+        if st.button("掲示板に疑義を投稿する", key=f"quiz_doubt_submit_{st.session_state.get('current_index', 0)}",
+                     type="primary", disabled=not doubt_text.strip()):
+            user = st.session_state.get("user", {})
+            uid = str(user.get("id", "guest"))
+            if uid == "guest":
+                st.warning("疑義の投稿には職員ログインが必要です。")
+            else:
+                title = f"【問題の疑義】{str(q[4])[:70]}"
+                content = f"対象問題：{q[4]}\n\n疑義・確認事項：\n{doubt_text.strip()}"
+                master_csv = "assets/spread_data/forum_master.csv"
+                user_csv = f"assets/users/{uid}/my_forum.csv"
+                save_message(title, content, "問題の異議申し立て", False, True,
+                             user.get("name", "職員"), uid, master_csv, user_csv)
+                st.success("掲示板に疑義を投稿しました。職員へ通知されます。")
+                st.rerun()
 
     if st.button("次の問題へ ➔", type="primary", width="stretch"):
         st.session_state.current_index += 1
         st.session_state.show_feedback = False
         st.session_state.show_self_check = False
         st.rerun()
+
 def check_answer(user_ans, correct_data, explanation, q):
     """選択形式の正誤判定"""
     ans = correct_data.split("|")[0] if "|" in correct_data else correct_data
@@ -3622,6 +3935,13 @@ def save_message(title, content, status, is_anon, is_public, u_name, u_id, MASTE
         df.to_csv(path, index=False, encoding="utf_8_sig")
         # 各ファイルをGitHubへ同期
         github_sync_engine(path, mode="upload")
+
+    # 掲示板の新規投稿をホーム画面へ通知（投稿者本人を除く）
+    if is_public:
+        event_type = "問題の疑義" if status == "問題の異議申し立て" else "掲示板"
+        create_home_notifications(event_type, f"掲示板：{title}",
+                                   f"投稿者：{new_data['ユーザー']}\n{str(content)[:180]}",
+                                   sender_id=u_id, sender_name=u_name, target_id=new_data["ID"])
 def submit_answer(m_id, ans_text, is_anon, u_name, u_id, MASTER_CSV):  # 回答者ID(u_id)を追加
     """回答を追記し、投稿者と回答者双方の個人ログにも反映させる"""
     df_master = read_master_csv(MASTER_CSV, encoding="utf_8_sig")
@@ -3766,6 +4086,32 @@ def show_message_hub():
     if f_cat != "すべて":
         target = cat_map.get(f_cat, f_cat)
         df = df[df["ステータス"] == target]
+
+    # お知らせから指定された掲示板投稿を直接表示
+    target_post_id = str(st.session_state.get("notification_target_post_id", "") or "")
+    if target_post_id:
+        target_rows = df[df["ID"].astype(str) == target_post_id]
+        if not target_rows.empty:
+            msg = target_rows.iloc[0]
+            st.markdown("### 🔔 お知らせから開いた掲示板投稿")
+            with st.container(border=True):
+                st.markdown(f"#### {msg['タイトル']}")
+                st.caption(f"👤 {msg['ユーザー']} | 📅 {msg['日時']}")
+                st.write(msg["内容"])
+                if pd.notna(msg["回答"]) and str(msg["回答"]).strip():
+                    st.markdown("---")
+                    st.markdown("##### 💬 コメント履歴")
+                    st.info(msg["回答"])
+            if st.button("掲示板一覧へ戻る", key=f"notice_post_back_{target_post_id}", type="primary"):
+                st.session_state.pop("notification_target_post_id", None)
+                st.rerun()
+            return
+        else:
+            st.warning("該当する掲示板投稿が見つかりません。削除されたか、閲覧権限がない可能性があります。")
+            if st.button("掲示板一覧へ", key="notice_post_missing_back"):
+                st.session_state.pop("notification_target_post_id", None)
+                st.rerun()
+            return
 
     # 9. 画面レイアウト
     col_list, col_detail = st.columns([1, 1.2])
@@ -4884,13 +5230,16 @@ def apply_pquest_theme():
     [data-testid="stMetricLabel"] { color:var(--pq-muted); font-weight:650; }
     [data-testid="stMetricValue"] { color:var(--pq-forest); font-weight:850; }
     div.stButton > button, div.stDownloadButton > button, div.stLinkButton > a {
-      border:1px solid #dce7e3; border-radius:12px; min-height:2.85rem;
-      padding:.58rem .9rem; font-weight:700; color:#29433e; background:#fff;
+      border:1px solid #0e6958 !important; border-radius:12px; min-height:2.85rem;
+      padding:.58rem .9rem; font-weight:800; color:#fff !important;
+      background:linear-gradient(135deg,#147d68,#0e6958) !important;
       transition:transform .16s ease,box-shadow .16s ease,border-color .16s ease;
+      box-shadow:0 5px 13px rgba(20,125,104,.14);
     }
+    div.stButton > button *, div.stDownloadButton > button *, div.stLinkButton > a * { color:#fff !important; }
     div.stButton > button:hover, div.stDownloadButton > button:hover, div.stLinkButton > a:hover {
-      border-color:#79b9a8; color:var(--pq-green); transform:translateY(-1px);
-      box-shadow:0 7px 18px rgba(20,125,104,.10);
+      border-color:#084f43 !important; color:#fff !important; background:#105e50 !important;
+      transform:translateY(-1px); box-shadow:0 7px 18px rgba(20,125,104,.22);
     }
     div.stButton > button[kind="primary"] {
       color:#fff !important; border-color:#0e6958 !important;
@@ -4975,6 +5324,24 @@ def apply_pquest_theme():
     .pq-training-status.is-independent { background:#edf8f1; color:#16834a; }
     .pq-training-status.is-double { background:#fff0f0; color:#c62828; }
     @media(max-width:700px) { .pq-training-snapshot { height:auto; min-height:0; } .pq-training-targets { max-height:none; } .pq-training-status-list { overflow:visible; } }
+    /* 操作できるボタンは緑色で統一 */
+    div.stButton > button {
+      background:#16834a !important;
+      color:#ffffff !important;
+      border:1px solid #16834a !important;
+      border-radius:10px !important;
+      font-weight:700 !important;
+    }
+    div.stButton > button:hover {
+      background:#116b3b !important;
+      border-color:#116b3b !important;
+      color:#ffffff !important;
+    }
+    div.stButton > button:disabled {
+      background:#a8cbb7 !important;
+      border-color:#a8cbb7 !important;
+      color:#ffffff !important;
+    }
     /* Responsive layout: Streamlit columns become comfortable full-width blocks on phones. */
     [data-testid="stHorizontalBlock"] { gap:clamp(.55rem,1.3vw,1rem); }
     @media(max-width:1100px) {
@@ -5217,7 +5584,7 @@ def _build_newcomer_progress_summary_uncached():
     df_tasks = read_master_csv(TASK_CSV, encoding="utf_8_sig").fillna("")
     if not {"id", "name", "role"}.issubset(df_users.columns):
         return [], df_tasks
-    newcomers = df_users[df_users["role"].astype(str).isin(["新人薬剤師", "新人"])].copy()
+    newcomers = df_users[df_users["role"].astype(str).str.contains("新人|新採|研修生", regex=True, na=False)].copy()
     categories = ["調剤室業務", "注射室業務", "DI室", "製剤室", "ミキシング", "麻薬"]
     summaries = []
     for _, person in newcomers.iterrows():
@@ -5250,63 +5617,149 @@ def _build_newcomer_progress_summary_uncached():
     return summaries, df_tasks
 
 
+def _training_independence_counts(uid):
+    total = 0
+    independent = 0
+    for dept, items in TRAINING_INDEPENDENCE_ITEMS.items():
+        total += len(items)
+        for item_name in items:
+            is_independent, _ = _training_independence_status(uid, dept, item_name)
+            independent += int(bool(is_independent))
+    return independent, total
+
 def show_mentor_home_dashboard():
-    """Educator-first landing page: newcomer progress is the primary content."""
+    """教育者ホーム：新人ごとに期間・今期目標・独り立ち状態・チェックリストを一枚で確認。"""
+    mentor_uid = str(st.session_state.get("user", {}).get("id", "guest"))
     summaries, df_tasks = _build_newcomer_progress_summary()
-    newcomers_count = len(summaries)
-    if summaries:
-        avg_progress = int(round(sum(x["全体進捗"] for x in summaries) / newcomers_count))
-        needs_attention = sum(1 for x in summaries if x["全体進捗"] < 25)
-        max_progress = max(x["全体進捗"] for x in summaries)
-    else:
-        avg_progress, needs_attention, max_progress = 0, 0, 0
+    programs = _training_read_json()
+    positions = _training_read_positions()
 
     st.markdown(
         "<section class='pq-hero'>"
         "<div class='pq-hero-kicker'>EDUCATION WORKSPACE</div>"
         "<div class='pq-hero-title'>新人育成ダッシュボード</div>"
-        "<p class='pq-hero-sub'>新人薬剤師の習得状況をひと目で確認。支援が必要な領域を早めに見つけましょう。</p>"
+        "<p class='pq-hero-sub'>新人ごとの現在期間・今期目標・独り立ち状況を一覧で確認できます。</p>"
         "<span class='pq-hero-tag'>教育係・管理者向け</span></section>",
         unsafe_allow_html=True
     )
 
-    render_training_home_progress(is_educator=True)
+    current_user = st.session_state.get("user", {})
+    current_uid = str(current_user.get("id", "guest"))
+    mentor_unread = _notification_unread_count(current_uid)
+    if st.button("🔔 お知らせ一覧を開く", key="mentor_notice_center", type="primary", width="stretch"):
+        st.session_state["page"] = "notifications"
+        st.rerun()
+    st.caption(f"未読のお知らせ：{mentor_unread}件")
+    render_home_notifications(show_list=False)
 
-    st.markdown(
-        "<div class='pq-section-head'><div><div class='pq-section-kicker'>NEWCOMER OVERVIEW</div>"
-        "<div class='pq-section-title'>新人薬剤師の進行状況</div>"
-        "<p class='pq-section-note'>各カテゴリの進捗を確認し、必要なフォローにつなげます。</p></div></div>",
-        unsafe_allow_html=True
-    )
+    profile_toggle_key = f"show_educator_profile_{current_uid}"
+    if st.button("🏷️ 自分のプロフィールを登録・編集", key=f"open_educator_profile_{current_uid}", type="primary", width="stretch"):
+        st.session_state[profile_toggle_key] = not st.session_state.get(profile_toggle_key, False)
+    if st.session_state.get(profile_toggle_key, False):
+        render_staff_profile(current_uid, editable=True, key_prefix=f"educator_profile_{current_uid}")
 
-    if not os.path.exists(LOGIN_CSV) or not os.path.exists(TASK_CSV):
-        st.warning("職員マスターまたは実務項目マスターが見つかりません。")
-        return
+    st.markdown("### 👥 新人ごとの教育状況")
+    st.caption("各新人のカード内に、部署ごとの期間・今期目標・業務別の独り立ち状態と、実務チェックリストの進捗をまとめています。")
+
     if not summaries:
         st.info("新人薬剤師がまだ登録されていません。")
     else:
-        df_summary = pd.DataFrame(summaries)
+        for person in summaries:
+            uid = str(person["ID"])
+            name = str(person["新人氏名"])
+            profile = load_staff_profile(uid)
+            checklist_progress = max(0, min(100, int(person.get("全体進捗", 0))))
 
-        st.markdown("<div class='pq-section-head'><div><div class='pq-section-kicker'>FOLLOW-UP</div>"
-                    "<div class='pq-section-title'>新人ごとの詳細を確認</div></div></div>",
-                    unsafe_allow_html=True)
-        names = [x["新人氏名"] for x in summaries]
-        selected_name = st.selectbox("詳細を確認する新人", names, key="pq_mentor_newcomer_select")
-        selected_person = next(x for x in summaries if x["新人氏名"] == selected_name)
-        if st.button("この新人の詳細記録を開く", type="primary", width="stretch", key="pq_open_newcomer_detail"):
-            st.session_state.target_user = selected_person
-            st.session_state.show_detail = True
-            st.session_state["pq_show_newcomer_detail"] = True
+            with st.container(border=True):
+                st.markdown(f"#### 👤 {html.escape(name)}")
+                # 部署ごとの教育プログラムを同じ新人カード内に集約
+                if programs:
+                    dept_cols = st.columns(max(1, min(3, len(programs))))
+                    for i, (dept, program) in enumerate(programs.items()):
+                        with dept_cols[i % len(dept_cols)]:
+                            idx, period_label, current_items, unassigned_items, configured = _training_current_period_info(
+                                uid, dept, program, positions
+                            )
+                            goals = current_items if current_items else unassigned_items
+                            goal_text = "／".join(
+                                str(item.get("goal") or item.get("name") or "")
+                                for item in goals
+                                if str(item.get("goal") or item.get("name") or "").strip()
+                            ) or "この期間の目標はありません"
 
-        if st.session_state.get("pq_show_newcomer_detail") and st.session_state.get("target_user", {}).get("ID") == selected_person["ID"]:
-            render_individual_detail(selected_person, df_tasks)
-            if st.button("詳細を閉じる", key="pq_close_newcomer_detail"):
-                st.session_state["pq_show_newcomer_detail"] = False
-                st.rerun()
+                            st.markdown(f"**{html.escape(str(dept))}**")
+                            st.markdown(f"<span class='pq-training-period'>{html.escape(str(period_label))}</span>",
+                                        unsafe_allow_html=True)
+                            st.caption("今期の目標")
+                            st.markdown(
+                                f"<div style='font-size:0.88rem;line-height:1.45;margin-bottom:8px'>{html.escape(goal_text)}</div>",
+                                unsafe_allow_html=True
+                            )
 
-    st.markdown("<div class='pq-section-head'><div><div class='pq-section-kicker'>EDUCATOR TOOLS</div>"
-                "<div class='pq-section-title'>教育・管理メニュー</div></div></div>",
-                unsafe_allow_html=True)
+                            status_items = []
+                            for item_name in TRAINING_INDEPENDENCE_ITEMS.get(dept, []):
+                                independent, state = _training_independence_status(uid, dept, item_name)
+                                label = "独り立ち" if independent else "ダブルチェック"
+                                color = "#16834a" if independent else "#c62828"
+                                status_items.append(
+                                    f"<div style='display:flex;justify-content:space-between;gap:6px;"
+                                    f"padding:3px 0;border-bottom:1px solid rgba(128,128,128,.18);font-size:.82rem'>"
+                                    f"<span>{html.escape(item_name)}</span>"
+                                    f"<b style='color:{color};white-space:nowrap'>{label}</b></div>"
+                                )
+                            if status_items:
+                                st.markdown("".join(status_items), unsafe_allow_html=True)
+                            else:
+                                st.caption("独り立ち項目は未登録")
+
+                # 実務チェックリストは部署・カテゴリ別に横棒で表示
+                st.markdown("---")
+                st.markdown("**☑️ 実務チェックリスト**")
+                checklist_categories = [
+                    ("調剤室業務", "調剤室業務 進捗"),
+                    ("注射室業務", "注射室業務 進捗"),
+                    ("DI室", "DI室 進捗"),
+                    ("製剤室", "製剤室 進捗"),
+                    ("ミキシング", "ミキシング 進捗"),
+                    ("麻薬", "麻薬 進捗")
+                ]
+                available_checklists = [(label, key, max(0, min(100, int(person.get(key, 0)))))
+                                         for label, key in checklist_categories
+                                         if key in person]
+                if available_checklists:
+                    checklist_cols = st.columns(3)
+                    for i, (label, key, percent) in enumerate(available_checklists):
+                        with checklist_cols[i % 3]:
+                            st.markdown(f"**{label}：{percent}%**")
+                            st.progress(percent / 100)
+                else:
+                    st.caption("チェックリストの進捗データがありません。")
+
+                st.markdown("**興味のある分野**")
+                interests = _profile_lines(profile.get("interest_fields_text", ""))
+                st.write(" ／ ".join(interests) if interests else "未登録")
+
+                with st.expander("資格・得意分野・経験を確認"):
+                    for label, key in [
+                        ("資格・認定", "qualifications_text"),
+                        ("得意・経験のある分野", "experience_fields_text")
+                    ]:
+                        st.markdown(f"**{label}**")
+                        values = _profile_lines(profile.get(key, ""))
+                        st.write(" ／ ".join(values) if values else "未登録")
+
+                if st.button("詳細記録を開く", type="primary", width="stretch",
+                             key=f"pq_open_person_detail_{uid}"):
+                    st.session_state["pq_detail_user_id"] = uid
+                    st.session_state["pq_show_newcomer_detail"] = True
+                if st.session_state.get("pq_show_newcomer_detail") and st.session_state.get("pq_detail_user_id") == uid:
+                    render_individual_detail(person, df_tasks)
+                    if st.button("詳細記録を閉じる", key=f"pq_close_person_detail_{uid}"):
+                        st.session_state["pq_show_newcomer_detail"] = False
+                        st.session_state.pop("pq_detail_user_id", None)
+                        st.rerun()
+
+    st.markdown("### ⚙️ 教育・管理メニュー")
     a, b, c = st.columns(3)
     with a:
         render_home_card("📊", "全員比較マトリックス", "新人同士の習得状況をカテゴリ別に比較します。", "mentor_matrix", "COMPARISON")
@@ -5315,6 +5768,145 @@ def show_mentor_home_dashboard():
     with c:
         render_home_card("👤", "ユーザー権限管理", "職員アカウントと役割を確認します。", "mentor_users", "ACCOUNT")
 
+
+# ==========================================
+# 職員プロフィール・称号（自由記載）
+# ==========================================
+def _profile_path(uid):
+    return os.path.join(USERS_DIR, str(uid), "profile.json")
+
+def load_staff_profile(uid):
+    path = _profile_path(uid)
+    default = {
+        "qualifications_text": "", "experience_fields_text": "", "interest_fields_text": "",
+        # 旧バージョン互換用。旧プロフィールがあれば自由記載欄へ引き継ぐ。
+        "interests": "", "qualifications": [], "teams": [], "fields": [], "other_titles": ""
+    }
+    try:
+        if os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+            if isinstance(saved, dict):
+                default.update(saved)
+    except Exception as e:
+        print(f"プロフィール読み込みエラー: {e}")
+
+    if not default.get("qualifications_text"):
+        legacy = list(default.get("qualifications", []) or [])
+        if default.get("other_titles"):
+            legacy.append(str(default["other_titles"]))
+        default["qualifications_text"] = "\n".join(str(x) for x in legacy if str(x).strip())
+    if not default.get("experience_fields_text"):
+        legacy = list(default.get("teams", []) or []) + list(default.get("fields", []) or [])
+        default["experience_fields_text"] = "\n".join(str(x) for x in legacy if str(x).strip())
+    if not default.get("interest_fields_text"):
+        default["interest_fields_text"] = str(default.get("interests", "") or "")
+    return default
+
+def save_staff_profile(uid, profile):
+    path = _profile_path(uid)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(profile, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+    try:
+        github_sync_engine(path, mode="upload")
+    except Exception as e:
+        print(f"プロフィール同期エラー: {e}")
+
+def _profile_lines(value):
+    if isinstance(value, list):
+        values = value
+    else:
+        values = re.split(r"[\n,、;；]+", str(value or ""))
+    return [str(x).strip() for x in values if str(x).strip()]
+
+PROFILE_CATALOG_PATH = os.path.join(SPREAD_DIR, "profile_item_catalog.json")
+
+def _load_profile_catalog():
+    default = {"資格・認定": [], "得意・経験のある分野": [], "興味のある分野": []}
+    try:
+        if os.path.exists(PROFILE_CATALOG_PATH):
+            with open(PROFILE_CATALOG_PATH, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+            if isinstance(saved, dict):
+                for key in default:
+                    default[key] = sorted(set(_profile_lines(saved.get(key, []))), key=str.casefold)
+    except Exception as e:
+        print(f"プロフィール共通項目の読み込みエラー: {e}")
+    return default
+
+def _save_profile_catalog(catalog):
+    os.makedirs(os.path.dirname(PROFILE_CATALOG_PATH), exist_ok=True)
+    tmp = PROFILE_CATALOG_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(catalog, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, PROFILE_CATALOG_PATH)
+    try:
+        github_sync_engine(PROFILE_CATALOG_PATH, mode="upload")
+    except Exception as e:
+        print(f"プロフィール共通項目の同期エラー: {e}")
+
+def render_staff_profile(uid, editable=False, key_prefix="profile"):
+    profile = load_staff_profile(uid)
+    catalog = _load_profile_catalog()
+    fields = [
+        ("資格・認定", "qualifications_text", "例：感染制御認定薬剤師"),
+        ("得意・経験のある分野", "experience_fields_text", "例：腎臓領域、化学療法チーム"),
+        ("興味のある分野", "interest_fields_text", "例：循環器、糖尿病")
+    ]
+
+    if editable:
+        st.markdown("### 🌱 職員プロフィール")
+        st.caption("項目は1つずつ追加できます。自分で新しい項目を登録すると、共通リストに追加され、他の職員も引用できます。")
+        selected_values = {}
+        for label, key, placeholder in fields:
+            st.markdown(f"**{label}**")
+            current = _profile_lines(profile.get(key, ""))
+            options = sorted(set(catalog.get(label, []) + current), key=str.casefold)
+            selected_values[key] = st.multiselect(
+                f"{label}から登録する項目を選択",
+                options=options,
+                default=[x for x in current if x in options],
+                key=f"{key_prefix}_{key}_select",
+                placeholder="共通リストから項目を選択"
+            )
+            new_item = st.text_input(
+                f"{label}に新しい項目を追加",
+                placeholder=placeholder,
+                key=f"{key_prefix}_{key}_new"
+            )
+            if st.button(f"「{new_item.strip()}」を共通リストに追加", key=f"{key_prefix}_{key}_add",
+                         disabled=not bool(new_item.strip()), width="stretch"):
+                item = new_item.strip()
+                catalog.setdefault(label, [])
+                if item not in catalog[label]:
+                    catalog[label].append(item)
+                    catalog[label] = sorted(set(catalog[label]), key=str.casefold)
+                    _save_profile_catalog(catalog)
+                selected = list(selected_values[key])
+                if item not in selected:
+                    selected.append(item)
+                profile[key] = selected
+                save_staff_profile(uid, profile)
+                st.success(f"「{item}」を共通項目に追加し、プロフィールに登録しました。")
+                st.rerun()
+
+        if st.button("プロフィールを保存", type="primary", width="stretch",
+                     key=f"{key_prefix}_save"):
+            save_staff_profile(uid, {key: list(values) for key, values in selected_values.items()})
+            st.success("プロフィールを保存しました。")
+            st.rerun()
+    else:
+        st.markdown("### 🏷️ プロフィール")
+        for label, key, _ in fields:
+            st.markdown(f"**{label}**")
+            values = _profile_lines(profile.get(key, ""))
+            if values:
+                st.markdown("　".join(f"`{html.escape(x)}`" for x in values))
+            else:
+                st.caption("未登録")
 
 def show_main_menu():
     """Role-aware home: educators land on newcomer progress, staff on learning."""
@@ -5356,7 +5948,13 @@ def show_main_menu():
         unsafe_allow_html=True
     )
 
-    render_training_home_progress(is_educator=False)
+    # お知らせボタンは挨拶の直下、レベル・ポイント表示の直前に配置
+    learner_unread = _notification_unread_count(u_id)
+    if st.button("🔔 お知らせ一覧を開く", key="home_notice_center", type="primary", width="stretch"):
+        st.session_state["page"] = "notifications"
+        st.rerun()
+    st.caption(f"未読のお知らせ：{learner_unread}件")
+    render_home_notifications(show_list=False)
 
     stat_cols = st.columns(3)
     remaining_exp = max(0, 1000 - int(exp))
@@ -5373,6 +5971,36 @@ def show_main_menu():
                 unsafe_allow_html=True
             )
     st.progress(min(1.0, max(0.0, int(exp) / 1000)), text=f"次のレベルまで：{int(exp)} / 1,000 EXP")
+
+    # プロフィールは新人・教育者とも自分で編集可能。教育者ホームでは他者の公開プロフィールを閲覧。
+    profile_toggle_key = f"show_my_profile_{u_id}"
+    if st.button("🏷️ 自分のプロフィールを登録・編集", key=f"open_my_profile_{u_id}", type="primary", width="stretch"):
+        st.session_state[profile_toggle_key] = not st.session_state.get(profile_toggle_key, False)
+    if st.session_state.get(profile_toggle_key, False):
+        render_staff_profile(u_id, editable=True, key_prefix=f"my_profile_{u_id}")
+
+    render_training_home_progress(is_educator=False)
+
+    # 新人本人の実務チェックリスト進捗をホームに一覧表示
+    st.markdown("### ☑️ 自分のチェックリスト進捗")
+    try:
+        my_summaries, _ = _build_newcomer_progress_summary_uncached()
+        my_summary = next((x for x in my_summaries if str(x.get("ID")) == str(u_id)), None)
+        categories = ["調剤室業務", "注射室業務", "DI室", "製剤室", "ミキシング", "麻薬"]
+        if my_summary:
+            progress_cols = st.columns(3)
+            for i, category in enumerate(categories):
+                percent = max(0, min(100, int(my_summary.get(f"{category} 進捗", 0))))
+                with progress_cols[i % 3]:
+                    st.markdown(f"**{category}：{percent}%**")
+                    st.progress(percent / 100)
+        else:
+            st.caption("チェックリストの進捗データがありません。")
+    except Exception as e:
+        st.caption(f"進捗を読み込めませんでした：{e}")
+    if st.button("☑️ チェックリストを更新する", key=f"home_open_checklist_{u_id}", type="primary", width="stretch"):
+        st.session_state["page"] = "checklist"
+        st.rerun()
 
     st.markdown("<div class='pq-quick'><div class='pq-quick-label'>START HERE · まずはここから</div>"
                 "<div class='pq-quick-title'>今日の学習を始めましょう</div>"
@@ -5476,6 +6104,13 @@ def main():
 
     elif current_page in ['study', 'meeting']:
         show_study_page()
+
+    elif current_page == 'notifications':
+        st.title("🔔 お知らせ一覧")
+        if st.button("← ホームへ戻る", key="notifications_back_home"):
+            st.session_state["page"] = "main"
+            st.rerun()
+        render_home_notifications(show_list=True)
 
     elif current_page == 'checklist':
         if st.session_state['is_guest']:
