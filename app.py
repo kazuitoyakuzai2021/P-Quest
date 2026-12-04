@@ -1028,7 +1028,7 @@ def _sync_existing_forum_posts_to_notifications():
                     "送信者ID": author_id, "送信者名": str(post.get("ユーザー", "")),
                     "種別": "掲示板", "対象者ID": author_id,
                     "対象者": str(post.get("ユーザー", "")),
-                    "タイトル": f"掲示板：{title}", "内容": content,
+                    "タイトル": f"掲示板：{str(post.get('ステータス', 'その他')).strip()}：{title}", "内容": content,
                     "遷移先": "board", "関連ID": post_id
                 }
                 events = pd.concat([events, pd.DataFrame([event])], ignore_index=True)
@@ -1065,11 +1065,34 @@ def _notification_unread_count(uid):
         return int((mine["既読"].astype(str) != "1").sum())
     except Exception: return 0
 
+def _notification_category(row):
+    """通知の大分類と項目名を返す。掲示板はステータス、新人更新は更新内容で分類。"""
+    kind = str(row.get("種別", "")).strip()
+    title = str(row.get("タイトル", "")).strip()
+    if kind in ["掲示板", "お知らせ", "質問", "要望", "問題の異議申し立て", "問題の異議", "問題の疑義"]:
+        parts = title.split("：", 2)
+        if len(parts) >= 3 and parts[0] == "掲示板":
+            category = parts[1]
+        else:
+            category = next((x for x in ["お知らせ", "質問", "要望", "問題の異議申し立て"] if x in title or kind == x), "その他")
+        return "掲示板", category
+    mapping = {
+        "おまとめノート": "おまとめノート",
+        "チェックリスト更新": "チェックリスト",
+        "チェックリスト": "チェックリスト",
+        "業務経験申請": "業務経験の承認申請",
+        "業務経験承認": "業務経験の承認",
+        "業務経験差し戻し": "業務経験の差し戻し",
+    }
+    return "新人進捗", mapping.get(kind, "その他")
+
+
 def render_home_notifications(show_list=False):
-    """ホームでは未読ポップアップ、一覧では既読・未読を切り替えて表示。"""
+    """ホームでは未読ポップアップ。お知らせ一覧は分類別・件名のみ表示し、詳細内で手動既読化。"""
     user = st.session_state.get("user", {})
     uid = str(user.get("id", "guest"))
-    if uid == "guest": return
+    if uid == "guest":
+        return
     try:
         mine = _load_user_notifications(uid)
         if mine.empty:
@@ -1084,49 +1107,54 @@ def render_home_notifications(show_list=False):
             st.toast(f"🔔 {latest.get('タイトル', '新しいお知らせ')}", icon="📣")
             shown_ids.update(new_rows["ID"].astype(str).tolist())
             st.session_state["popup_notification_ids"] = list(shown_ids)
-        if not show_list: return
+        if not show_list:
+            return
+
         filter_label = st.radio("表示するお知らせ", ["すべて", "未読のみ", "既読のみ"], horizontal=True, key="notification_read_filter")
         rows = mine[mine["既読"] != "1"].copy() if filter_label == "未読のみ" else (mine[mine["既読"] == "1"].copy() if filter_label == "既読のみ" else mine.copy())
         rows = rows.sort_values("日時", ascending=False)
+        rows["分類"] = rows.apply(_notification_category, axis=1)
         st.caption(f"未読 {len(unread)} 件 ／ 全 {len(mine)} 件")
         if rows.empty:
-            st.info("該当するお知らせはありません。"); return
-        role = str(user.get("role", "一般"))
-        is_educator = any(x in role for x in ["管理者", "教育係", "メンター"])
-        if is_educator:
-            rows["対象者"] = rows["対象者"].replace("", "その他")
-            for person_name, group in rows.groupby("対象者", sort=False):
-                with st.expander(f"👤 {person_name}さん（{len(group)}件）", expanded=True):
-                    _render_notification_rows(mine, group)
-        else: _render_notification_rows(mine, rows)
-    except Exception as e:
-        st.warning(f"通知を読み込めませんでした: {e}")
+            st.info("該当するお知らせはありません。")
+            return
 
-def _render_notification_rows(all_notifications, rows):
-    uid = str(st.session_state.get("user", {}).get("id", "guest"))
-    for _, row in rows.iterrows():
-        is_read = str(row.get("既読", "0")) == "1"
-        with st.container(border=True):
-            status = "既読" if is_read else "未読"
-            st.markdown(f"**{row.get('タイトル', '通知')}**　`{row.get('種別', '')}`　`{status}`")
-            st.caption(str(row.get("日時", "")))
-            st.write(str(row.get("内容", ""))[:300])
-            c1, c2 = st.columns([1, 4])
-            if not is_read and c1.button("既読にする", key=f"notice_read_{uid}_{row.get('ID')}"):
-                _, full_reads = _ensure_notification_storage()
-                mask = ((full_reads["通知ID"].astype(str) == str(row.get("ID"))) & (full_reads["宛先ID"].astype(str) == uid))
-                full_reads.loc[mask, "既読"] = "1"
-                full_reads.loc[mask, "既読日時"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                full_reads[NOTIFICATION_READ_COLUMNS].to_csv(NOTIFICATION_READS_CSV, index=False, encoding="utf_8_sig")
-                _notification_sync(NOTIFICATION_READS_CSV, "upload")
-                st.rerun()
-            if c2.button("内容を開く", key=f"notice_open_{uid}_{row.get('ID')}"):
-                destination = str(row.get("遷移先", "board"))
-                st.session_state["page"] = destination
-                if destination == "board":
+        # 「掲示板：カテゴリ：件名」「🔰 新人進捗：更新項目：件名」の形式で表示
+        for _, row in rows.iterrows():
+            status = "未読" if str(row.get("既読", "0")) != "1" else "既読"
+            major, subcategory = _notification_category(row)
+            raw_title = str(row.get("タイトル", "通知")).strip()
+            if major == "掲示板":
+                parts = raw_title.split("：", 2)
+                subject = parts[2] if len(parts) >= 3 and parts[0] == "掲示板" else (parts[-1] if parts else raw_title)
+                heading = f"📌 掲示板：{subcategory}：{subject}"
+            else:
+                subject = raw_title
+                # 通知タイトル先頭の新人名表記はそのまま件名として保持
+                heading = f"🔰 新人進捗：{subcategory}：{subject}"
+            with st.expander(f"{'🟢' if status == '未読' else '⚪'} {heading}", expanded=False):
+                st.caption(f"{row.get('日時', '')}　／　{status}")
+                if str(row.get("対象者", "")).strip():
+                    st.caption(f"対象者：{row.get('対象者')}")
+                st.write(str(row.get("内容", "")))
+                c1, c2 = st.columns(2)
+                if c1.button("既読にする" if status == "未読" else "未読に戻す", key=f"notice_toggle_{uid}_{row.get('ID')}"):
+                    _, full_reads = _ensure_notification_storage()
+                    mask = ((full_reads["通知ID"].astype(str) == str(row.get("ID"))) & (full_reads["宛先ID"].astype(str) == uid))
+                    if mask.any():
+                        new_read = "0" if status == "既読" else "1"
+                        full_reads.loc[mask, "既読"] = new_read
+                        full_reads.loc[mask, "既読日時"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S") if new_read == "1" else ""
+                        full_reads[NOTIFICATION_READ_COLUMNS].to_csv(NOTIFICATION_READS_CSV, index=False, encoding="utf_8_sig")
+                        _notification_sync(NOTIFICATION_READS_CSV, "upload")
+                    st.rerun()
+                if str(row.get("遷移先", "")) == "board" and c2.button("掲示板の投稿を開く", key=f"notice_board_{uid}_{row.get('ID')}"):
+                    st.session_state["page"] = "board"
                     st.session_state["notification_target_post_id"] = str(row.get("関連ID", ""))
                     st.session_state["forum_view"] = "list"
-                st.rerun()
+                    st.rerun()
+    except Exception as e:
+        st.warning(f"通知を読み込めませんでした: {e}")
 
 # ==========================================
 #　おまとめノート
@@ -3939,7 +3967,7 @@ def save_message(title, content, status, is_anon, is_public, u_name, u_id, MASTE
     # 掲示板の新規投稿をホーム画面へ通知（投稿者本人を除く）
     if is_public:
         event_type = "問題の疑義" if status == "問題の異議申し立て" else "掲示板"
-        create_home_notifications(event_type, f"掲示板：{title}",
+        create_home_notifications(event_type, f"掲示板：{status}：{title}",
                                    f"投稿者：{new_data['ユーザー']}\n{str(content)[:180]}",
                                    sender_id=u_id, sender_name=u_name, target_id=new_data["ID"])
 def submit_answer(m_id, ans_text, is_anon, u_name, u_id, MASTER_CSV):  # 回答者ID(u_id)を追加
