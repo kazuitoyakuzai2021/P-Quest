@@ -14,6 +14,7 @@ import io
 import numpy as np
 import urllib.parse
 import hashlib
+import hmac
 import html
 from collections import Counter
 ##streamlit run app.py
@@ -522,98 +523,190 @@ def get_image_base64(path):
             data = f.read()
         return base64.b64encode(data).decode()
     return None
+REMEMBER_COOKIE_NAME = "pquest_remember_v1"
+REMEMBER_DAYS = 7
+SESSION_IDLE_SECONDS = 30 * 60
+MENTOR_REAUTH_SECONDS = 15 * 60
+
+def _get_cookie_controller():
+    if "_pquest_cookie_controller" not in st.session_state:
+        try:
+            import extra_streamlit_components as stx
+            st.session_state["_pquest_cookie_controller"] = stx.CookieManager(key="pquest_auth_cookie_manager")
+        except Exception as exc:
+            st.session_state["_pquest_cookie_error"] = str(exc)
+            return None
+    return st.session_state["_pquest_cookie_controller"]
+
+def _remember_secret():
+    try:
+        value = str(st.secrets.get("PQUEST_AUTH_SECRET", "")).strip()
+    except Exception:
+        value = ""
+    return value if len(value) >= 32 else None
+
+def _make_remember_token(user):
+    secret = _remember_secret()
+    if not secret:
+        return None
+    payload = {"uid": str(user.get("id", "")), "exp": int(time.time()) + REMEMBER_DAYS * 86400,
+               "nonce": hashlib.sha256(os.urandom(32)).hexdigest()}
+    body = base64.urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode()).decode().rstrip("=")
+    signature = hmac.new(secret.encode(), body.encode(), hashlib.sha256).hexdigest()
+    return body + "." + signature
+
+def _read_remember_token(token):
+    secret = _remember_secret()
+    if not secret or not token or "." not in str(token):
+        return None
+    try:
+        body, signature = str(token).rsplit(".", 1)
+        expected = hmac.new(secret.encode(), body.encode(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(signature, expected):
+            return None
+        padded = body + "=" * (-len(body) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(padded.encode()).decode())
+        if int(payload.get("exp", 0)) < int(time.time()):
+            return None
+        uid = str(payload.get("uid", ""))
+        if not uid or uid == "admin":
+            return None
+        with open(LOGIN_FILE, encoding="utf_8_sig", newline="") as fp:
+            for row in csv.DictReader(fp):
+                if str(row.get("id", "")) == uid:
+                    return row
+    except Exception:
+        return None
+    return None
+
+def _set_remember_cookie(user):
+    controller = _get_cookie_controller()
+    token = _make_remember_token(user)
+    if controller is None or token is None:
+        return False
+    try:
+        controller.set(REMEMBER_COOKIE_NAME, token,
+                       expires_at=datetime.datetime.now() + datetime.timedelta(days=REMEMBER_DAYS))
+        return True
+    except Exception as exc:
+        st.warning(f"端末記憶を設定できませんでした。通常ログインとして続行します。({exc})")
+        return False
+
+def _delete_remember_cookie():
+    controller = _get_cookie_controller()
+    if controller is not None:
+        try:
+            controller.delete(REMEMBER_COOKIE_NAME)
+        except Exception:
+            pass
+
+def _finish_login(user, remember=False):
+    st.session_state["logged_in"] = True
+    st.session_state["user"] = user
+    st.session_state["is_staff_confirmed"] = True
+    st.session_state["is_guest"] = False
+    st.session_state["page"] = "main"
+    st.session_state["last_activity_at"] = time.time()
+    st.session_state["mentor_reauth_at"] = 0
+    st.session_state["identity_confirmation_required"] = False
+    if remember and not _set_remember_cookie(user):
+        st.session_state["remember_cookie_warning"] = True
+
+def logout_user():
+    _delete_remember_cookie()
+    st.session_state.clear()
+    st.rerun()
+
+def show_identity_confirmation_page():
+    user = st.session_state.get("user", {})
+    st.markdown("## おかえりなさい")
+    st.markdown(f"### {html.escape(str(user.get('name', '職員')))} さん")
+    st.caption("この端末に保存されたログイン情報を確認しました。本人確認後、有効期限を7日後に延長します。")
+    c1, c2 = st.columns(2)
+    with c1:
+        if st.button("はい、本人です", type="primary", width="stretch", key="confirm_saved_identity"):
+            # 本人確認が完了したタイミングでCookieの有効期限を7日後に更新する（スライディング期限）。
+            # 期限切れのCookieは自動ログインに使えないため、通常ログインが必要。
+            if not _set_remember_cookie(user):
+                st.session_state["remember_cookie_warning"] = True
+            st.session_state["identity_confirmation_required"] = False
+            st.session_state["last_activity_at"] = time.time()
+            st.session_state["page"] = "main"
+            st.rerun()
+    with c2:
+        if st.button("別の職員としてログイン", width="stretch", key="switch_saved_identity"):
+            logout_user()
+
+def show_mentor_reauth_page():
+    user = st.session_state.get("user", {})
+    st.markdown("## 🔐 教育者画面の再認証")
+    st.info("新人の個人別進捗や権限設定を保護するため、パスワードを再確認します。")
+    with st.form("mentor_reauthentication_form"):
+        staff_id = st.text_input("職員番号", value=str(user.get("id", "")), disabled=True)
+        password = st.text_input("パスワード", type="password")
+        submitted = st.form_submit_button("認証して続行", type="primary", width="stretch")
+    if submitted:
+        verified = check_login(staff_id, password)
+        role = str((verified or {}).get("role", ""))
+        if verified and any(x in role for x in ["管理者", "教育係", "メンター"]):
+            st.session_state["mentor_reauth_at"] = time.time()
+            st.session_state["last_activity_at"] = time.time()
+            st.session_state["page"] = st.session_state.get("pending_mentor_page", "mentor_dashboard")
+            st.rerun()
+        st.error("認証できませんでした。パスワードを確認してください。")
+    if st.button("ホームへ戻る", key="mentor_reauth_back"):
+        st.session_state["page"] = "main"
+        st.rerun()
+
 def show_staff_confirmation_page():
-    hospital_img = get_image_base64("assets/image/img.png")
     logo_img = get_image_base64("assets/image/file.png")
+    st.markdown("""
+    <style>
+    [data-testid="stAppViewContainer"] {background:radial-gradient(circle at 15% 10%,#e8f3ef 0,transparent 34%),linear-gradient(135deg,#f7faf9 0%,#edf3f1 55%,#f8fafc 100%);}
+    [data-testid="stHeader"],footer{visibility:hidden;}
+    .pq-login-card{max-width:540px;margin:4vh auto 2vh;padding:clamp(24px,5vw,42px);background:rgba(255,255,255,.97);border:1px solid #dce8e3;border-radius:24px;box-shadow:0 18px 55px rgba(15,55,44,.10);}
+    .pq-login-kicker{text-align:center;font-size:10px;letter-spacing:2px;color:#668078;font-weight:800;margin:8px 0;}
+    .pq-login-title{text-align:center;font-size:28px;font-weight:850;color:#173c33;margin:0;}
+    .pq-login-sub{text-align:center;color:#64766f;font-size:13px;margin:6px 0 24px;}
+    .pq-login-card [data-testid="stTextInput"] label{color:#29483f!important;font-weight:700!important;}
+    .pq-login-card input{border-radius:11px!important;}
+    .pq-login-card [data-testid="stButton"] button{border-radius:12px;min-height:46px;font-weight:700;}
+    </style>""", unsafe_allow_html=True)
+    st.markdown("<div class='pq-login-card'>", unsafe_allow_html=True)
+    if logo_img:
+        st.markdown(f"<div style='text-align:center'><img src='data:image/png;base64,{logo_img}' style='width:52px;height:52px;object-fit:contain'></div>", unsafe_allow_html=True)
+    else:
+        st.markdown("<div style='text-align:center;font-size:32px;color:#005243;font-weight:900'>P</div>", unsafe_allow_html=True)
+    st.markdown("<div class='pq-login-kicker'>HAMAMATSU MEDICAL CENTER · PHARMACY</div><div class='pq-login-title'>P-Quest</div><div class='pq-login-sub'>薬剤科 教育・学習プラットフォーム</div>", unsafe_allow_html=True)
+    u_id = st.text_input("職員番号", placeholder="職員番号を入力", key="login_id")
+    u_pw = st.text_input("パスワード", type="password", placeholder="パスワードを入力", key="login_pw")
+    st.markdown("<div style='color:#9a4b32;font-size:12px;margin:14px 0 6px;font-weight:700'>【利用に関する同意】</div>", unsafe_allow_html=True)
+    agreed = st.checkbox("データが教育・研究等に利用される場合があることに同意します", value=True, key="login_agreed")
+    remember = st.checkbox("この個人端末でログイン状態を維持する（利用のたびに7日間延長）", value=False, key="remember_this_device")
+    st.caption("共有PCではチェックを入れないでください。")
+    if st.button("ログイン", type="primary", width="stretch", key="pq_login_submit"):
+        if not agreed:
+            st.warning("ログインするには利用に関する同意が必要です。")
+        else:
+            user = check_login(u_id, u_pw)
+            if user:
+                _finish_login(user, remember=remember)
+                st.rerun()
+            else:
+                st.error("職員番号またはパスワードが違います。")
+    st.markdown("<div style='height:1px;background:#e8eeeb;margin:22px 0 16px'></div>", unsafe_allow_html=True)
+    col_g,col_s=st.columns(2)
+    with col_g:
+        if st.button("ゲストとして利用",width="stretch",key="pq_guest_login"):
+            st.session_state["is_guest"]=True
+            st.rerun()
+    with col_s:
+        if st.button("新規登録",width="stretch",key="pq_signup_open"):
+            st.session_state["view"]="signup"
+            st.session_state["is_staff_confirmed"]=True
+            st.rerun()
+    st.markdown("</div>",unsafe_allow_html=True)
 
-    # CSSの定義
-    st.markdown(f"""
-        <style>
-        .stApp {{
-            background: url("data:image/png;base64,{hospital_img}");
-            background-size: cover;
-            background-position: center;
-        }}
-
-        /* ラベル（文字）を読みやすく */
-        .stTextInput label, .stCheckbox label {{
-            color: #1E293B !important;
-            font-weight: bold !important;
-        }}
-
-        /* ボタンのカスタマイズ（緑色にする場合） */
-        div.stButton > button:first-child {{
-            background-color: #005243;
-            color: white;
-            border-radius: 10px;
-        }}
-
-        header, footer {{ visibility: hidden !important; }}
-        </style>
-    """, unsafe_allow_html=True)
-
-    # 画面の中央に配置するためのレイアウト調整
-    _, center_col, _ = st.columns([1, 2, 1])
-
-    with center_col:
-        # ここで1つの「箱」を開始
-        with st.container():
-            st.markdown('<div class="login-card">', unsafe_allow_html=True)
-
-            # 1. ロゴとタイトル
-            if logo_img:
-                st.markdown(f'<img src="data:image/png;base64,{logo_img}" style="width:70px; margin-bottom:10px;">',
-                            unsafe_allow_html=True)
-            st.markdown("<h2 style='color:#1E293B; margin-bottom:0;'>P-Quest（浜松医療センター　薬剤科　教育用アプリ）</h2>", unsafe_allow_html=True)
-            st.markdown("<p style='color:#1E293B; font-size:24px;'>ver 1.0</p>", unsafe_allow_html=True)
-            st.markdown(
-                "<span style='background:#005243; color:white; padding:3px 12px; border-radius:10px; font-size:12px; font-weight:bold;'>職員認証・ログイン</span>",
-                unsafe_allow_html=True)
-            st.markdown("<div style='margin-bottom:25px;'></div>", unsafe_allow_html=True)
-
-            # 2. 入力フォーム（ここも箱の中！）
-            u_id = st.text_input("職員番号", placeholder="半角6桁", key="login_id")
-            u_pw = st.text_input("パスワード", type="password", placeholder="数字4桁", key="login_pw")
-
-            st.markdown(
-                "<p style='font-size:20px; color:#FF4500; text-align:left; margin-top:20px;'>【同意】データは研究等に利用される場合があります。</p>",
-                unsafe_allow_html=True)
-            agreed = st.checkbox("同意してログイン", value=True)
-
-            if st.button("ログイン", width="stretch"):
-                user = check_login(u_id, u_pw)
-                if user:
-                    st.session_state['logged_in'] = True
-                    st.session_state['user'] = user
-                    st.session_state['is_staff_confirmed'] = True
-                    st.rerun()
-                else:
-                    st.error("番号またはパスワードが違います")
-
-            # 3. ゲスト・新規登録ボタン
-            st.markdown("<hr style='margin: 20px 0; border:0; border-top:1px solid #eee;'>", unsafe_allow_html=True)
-            col_g, col_s = st.columns(2)
-            with col_g:
-                if st.button("👤 ゲスト", width="stretch"):
-                    st.session_state['is_guest'] = True
-                    st.rerun()
-            with col_s:
-                if st.button("📝 新規登録", width="stretch"):
-                    st.session_state['view'] = 'signup'  # 表示をsignupに切り替え
-                    st.session_state['is_staff_confirmed'] = True  # 最初のゲートを通過させる
-                    st.rerun()
-
-            # 4. 公式HPリンク
-            st.markdown(f"""
-                <div style="margin-top: 20px;">
-                    <a href="https://www.hmedc.or.jp/department/pharmacy/" target="_blank" 
-                       style="color:#005243; text-decoration:none; font-weight:bold; font-size:13px;">
-                       🏥 薬剤科 公式HP
-                    </a>
-                </div>
-            """, unsafe_allow_html=True)
-
-            st.markdown('</div>', unsafe_allow_html=True)  # ここで箱を閉じる
 def check_login(user_id, password):
     """CSVからログイン情報を確認（最新名簿を同期してから照合）"""
     # 管理者は同期なしで即時判定（緊急用）
@@ -1848,60 +1941,85 @@ def show_training_educator():
         all_users = pd.DataFrame(columns=["id", "name", "role"])
     for col in ["role", "id", "name"]:
         if col not in all_users.columns: all_users[col] = ""
-    learners = all_users[all_users["role"].astype(str).str.contains("新人|新採|研修生", na=False)]
+    learners = all_users[all_users["role"].astype(str).apply(_is_learner_role)].copy()
+    category_map = _load_learner_categories()
+    if not learners.empty:
+        learners["新人区分"] = learners["id"].astype(str).map(category_map).fillna("新卒")
+        learners["_区分順"] = learners["新人区分"].map({"新卒": 0, "中途": 1, "復帰": 2})
     tabs = st.tabs(["👥 新人の現在期間・独り立ち状況", "📝 業務の承認", "🗓️ 期間の設定"])
     with tabs[0]:
         if not learners.empty:
             st.markdown("#### 新人別・教育状況一覧")
-            st.caption("現在期間・今期の目標・独り立ち業務を部署ごとに一覧できます。")
+            st.caption("現在期間・今期の目標・独り立ち業務を部署ごとに一覧できます。区分で絞り込み、氏名順・区分順に並び替えできます。")
+            c_filter, c_sort = st.columns(2)
+            with c_filter:
+                training_category_filter = st.multiselect(
+                    "表示する区分", LEARNER_CATEGORY_OPTIONS, default=LEARNER_CATEGORY_OPTIONS,
+                    key="training_educator_category_filter_v1"
+                )
+            with c_sort:
+                training_sort = st.selectbox(
+                    "並び替え", ["区分順 → 氏名順", "氏名順", "氏名逆順"],
+                    key="training_educator_sort_v1"
+                )
+            learners = learners[learners["新人区分"].isin(training_category_filter)].copy()
+            if training_sort == "氏名順":
+                learners = learners.sort_values("name", kind="stable")
+            elif training_sort == "氏名逆順":
+                learners = learners.sort_values("name", ascending=False, kind="stable")
+            else:
+                learners = learners.sort_values(["_区分順", "name"], kind="stable")
             for _, learner in learners.iterrows():
                 uid = str(learner["id"])
-                st.markdown(f"**{learner['name']}さん**")
+                category_label = _learner_category_label(learner["新人区分"])
+                suffix = f"（{category_label}）" if category_label else ""
+                st.markdown(f"**{learner['name']}さん** {suffix}")
                 dept_cols = st.columns(max(1, min(3, len(programs))))
                 for i, (dept, prog) in enumerate(programs.items()):
                     with dept_cols[i % len(dept_cols)]:
                         _render_training_dept_snapshot(uid, dept, prog, positions, compact=True)
-            st.markdown("#### 新人ごとの教育プログラム詳細")
-            learner_options = {f"{r['name']}（{r['id']}）": str(r['id']) for _, r in learners.iterrows()}
-            selected_label = st.selectbox("詳細を表示する新人", list(learner_options.keys()), key="training_educator_detail_learner")
-            selected_uid = learner_options[selected_label]
-            selected_learner = learners[learners["id"].astype(str) == selected_uid].iloc[0]
-            st.caption(f"{selected_learner['name']}さんの教育プログラム")
-            for dept, prog in programs.items():
-                match = positions[(positions["職員ID"].astype(str) == selected_uid) & (positions["部署"] == dept)]
-                periods = prog.get("periods", [])
-                current_idx = 0
-                if not match.empty and periods:
-                    try: current_idx = max(0, min(int(match.iloc[-1]["現在期間"]), len(periods)-1))
-                    except (TypeError, ValueError): current_idx = 0
-                current_label = periods[current_idx] if periods else "未設定"
-                with st.expander(f"{dept}｜現在期間：{current_label}", expanded=False):
-                    _render_training_period_targets(selected_uid, dept, prog, positions, compact=False)
-                    st.divider()
-                    detail_rows = []
-                    for n, item in enumerate(prog.get("items", [])):
-                        name = str(item.get("name", f"項目{n+1}"))
-                        start_idx = _training_item_start(item)
-                        task_state = _training_item_state(selected_uid, dept, name)
-                        approval = str(task_state.get("承認状態", "未実施"))
-                        task_status = "独り立ち" if approval == "承認済み" else "ダブルチェック"
-                        detail_rows.append({"教育項目": name,
-                            "開始期間": periods[start_idx] if start_idx is not None and start_idx < len(periods) else "未設定",
-                            "状態": task_status,
-                            "目標": item.get("goal", ""),
-                            "詳細": item.get("details", "")})
-                    if detail_rows:
-                        st.dataframe(pd.DataFrame(detail_rows), hide_index=True, width="stretch")
-                    st.markdown("**独り立ち確認項目**")
-                    independence_rows = []
-                    for item_name in TRAINING_INDEPENDENCE_ITEMS.get(dept, []):
-                        independent, state = _training_independence_status(selected_uid, dept, item_name)
-                        status_label = "独り立ち" if independent else "ダブルチェック"
-                        independence_rows.append({"業務": item_name, "状態": status_label,
-                            "承認者": state.get("承認者", ""), "承認日時": state.get("承認日時", "")})
-                    if independence_rows:
-                        st.dataframe(pd.DataFrame(independence_rows), hide_index=True, width="stretch")
-        else: st.info("新人ユーザーが登録されていません。")
+            if not learners.empty:
+                st.markdown("#### 新人ごとの教育プログラム詳細")
+                learner_options = {f"{r['name']}（{r['id']}）": str(r['id']) for _, r in learners.iterrows()}
+                selected_label = st.selectbox("詳細を表示する新人", list(learner_options.keys()), key="training_educator_detail_learner")
+                selected_uid = learner_options[selected_label]
+                selected_learner = learners[learners["id"].astype(str) == selected_uid].iloc[0]
+                st.caption(f"{selected_learner['name']}さんの教育プログラム")
+                for dept, prog in programs.items():
+                    match = positions[(positions["職員ID"].astype(str) == selected_uid) & (positions["部署"] == dept)]
+                    periods = prog.get("periods", [])
+                    current_idx = 0
+                    if not match.empty and periods:
+                        try: current_idx = max(0, min(int(match.iloc[-1]["現在期間"]), len(periods)-1))
+                        except (TypeError, ValueError): current_idx = 0
+                    current_label = periods[current_idx] if periods else "未設定"
+                    with st.expander(f"{dept}｜現在期間：{current_label}", expanded=False):
+                        _render_training_period_targets(selected_uid, dept, prog, positions, compact=False)
+                        st.divider()
+                        detail_rows = []
+                        for n, item in enumerate(prog.get("items", [])):
+                            name = str(item.get("name", f"項目{n+1}"))
+                            start_idx = _training_item_start(item)
+                            task_state = _training_item_state(selected_uid, dept, name)
+                            approval = str(task_state.get("承認状態", "未実施"))
+                            task_status = "独り立ち" if approval == "承認済み" else "ダブルチェック"
+                            detail_rows.append({"教育項目": name,
+                                "開始期間": periods[start_idx] if start_idx is not None and start_idx < len(periods) else "未設定",
+                                "状態": task_status,
+                                "目標": item.get("goal", ""),
+                                "詳細": item.get("details", "")})
+                        if detail_rows:
+                            st.dataframe(pd.DataFrame(detail_rows), hide_index=True, width="stretch")
+                        st.markdown("**独り立ち確認項目**")
+                        independence_rows = []
+                        for item_name in TRAINING_INDEPENDENCE_ITEMS.get(dept, []):
+                            independent, state = _training_independence_status(selected_uid, dept, item_name)
+                            status_label = "独り立ち" if independent else "ダブルチェック"
+                            independence_rows.append({"業務": item_name, "状態": status_label,
+                                "承認者": state.get("承認者", ""), "承認日時": state.get("承認日時", "")})
+                        if independence_rows:
+                            st.dataframe(pd.DataFrame(independence_rows), hide_index=True, width="stretch")
+            else: st.info("新人ユーザーが登録されていません。")
     with tabs[1]:
         render_training_approval_queue()
     with tabs[2]:
@@ -2212,6 +2330,50 @@ def show_mentor_page():
             render_master_editor()
     elif menu == "👤 ユーザー権限管理":
         render_user_role_editor()
+LEARNER_CATEGORY_CSV = os.path.join(SPREAD_DIR, "learner_categories.csv")
+LEARNER_CATEGORY_OPTIONS = ["新卒", "中途", "復帰"]
+
+
+def _load_learner_categories():
+    """新人区分を認証情報(login_data.csv)から分離して読み込む。"""
+    if not os.path.exists(LEARNER_CATEGORY_CSV):
+        return {}
+    try:
+        df = pd.read_csv(LEARNER_CATEGORY_CSV, encoding="utf_8_sig").fillna("")
+        if not {"職員ID", "区分"}.issubset(df.columns):
+            return {}
+        return {
+            str(row["職員ID"]): (str(row["区分"]) if str(row["区分"]) in LEARNER_CATEGORY_OPTIONS else "新卒")
+            for _, row in df.iterrows()
+        }
+    except Exception as e:
+        st.warning(f"新人区分データを読み込めませんでした: {e}")
+        return {}
+
+
+def _save_learner_categories(category_map):
+    """新人区分を専用CSVへ保存し、利用可能な場合はGitHub同期する。"""
+    os.makedirs(os.path.dirname(LEARNER_CATEGORY_CSV), exist_ok=True)
+    rows = [{"職員ID": str(uid), "区分": category if category in LEARNER_CATEGORY_OPTIONS else "新卒"}
+            for uid, category in category_map.items()]
+    pd.DataFrame(rows, columns=["職員ID", "区分"]).to_csv(
+        LEARNER_CATEGORY_CSV, index=False, encoding="utf_8_sig")
+    try:
+        if "github_sync_engine" in globals():
+            github_sync_engine(LEARNER_CATEGORY_CSV, mode="upload")
+    except Exception as e:
+        st.warning(f"区分はローカル保存しましたが、GitHub同期に失敗しました: {e}")
+
+
+def _is_learner_role(role):
+    return bool(re.search(r"新人|新採|研修生", str(role or "")))
+
+
+def _learner_category_label(category):
+    category = category if category in LEARNER_CATEGORY_OPTIONS else "新卒"
+    return "" if category == "新卒" else category
+
+
 def render_user_role_editor():
     """👤 login_data.csv の role（役職）を編集し、GitHubへ同期する専用画面"""
     st.markdown("### 👤 ユーザー権限管理")
@@ -2279,74 +2441,148 @@ def render_user_role_editor():
         if st.button("🔄 キャンセル（再読み込み）", width="stretch"):
             # 編集を破棄して最新のCSVデータを読み込み直す
             st.rerun()
+
+    # 新人区分はパスワードを含むlogin_data.csvとは分離して管理する。
+    st.divider()
+    st.markdown("### 🎓 新人区分の管理")
+    st.caption("新人区分は専用CSVに保存します。新卒は一覧画面では区分表示を省略します。")
+    learner_rows = df[df["role"].astype(str).apply(_is_learner_role)].copy()
+    if learner_rows.empty:
+        st.info("新人薬剤師に該当するアカウントがありません。")
+    else:
+        category_map = _load_learner_categories()
+        category_df = pd.DataFrame([
+            {"職員ID": str(row["id"]), "氏名": str(row["name"]),
+             "新人区分": category_map.get(str(row["id"]), "新卒")}
+            for _, row in learner_rows.iterrows()
+        ])
+        edited_categories = st.data_editor(
+            category_df,
+            hide_index=True,
+            width="stretch",
+            disabled=["職員ID", "氏名"],
+            column_config={
+                "職員ID": st.column_config.TextColumn("職員ID"),
+                "氏名": st.column_config.TextColumn("氏名"),
+                "新人区分": st.column_config.SelectboxColumn(
+                    "新人区分", options=LEARNER_CATEGORY_OPTIONS, required=True,
+                    help="新卒・中途・復帰から選択してください"
+                ),
+            },
+            key="learner_category_editor_v1",
+        )
+        if st.button("💾 新人区分を保存", type="primary", width="stretch", key="save_learner_categories"):
+            new_map = {str(row["職員ID"]): str(row["新人区分"])
+                       for _, row in edited_categories.iterrows()}
+            _save_learner_categories(new_map)
+            st.success("新人区分を保存しました。")
+            st.rerun()
+
 def render_dashboard_view():
     st.title("新人薬剤師 育成進捗一覧")
 
-    # マスター読み込み
     if not os.path.exists(LOGIN_CSV) or not os.path.exists(TASK_CSV):
         st.error("マスターデータが見つかりません。")
         return
 
-    df_users = pd.read_csv(LOGIN_CSV, encoding="utf_8_sig")
-    newcomers = df_users[df_users['role'].isin(["新人薬剤師", "新人"])]
+    df_users = pd.read_csv(LOGIN_CSV, encoding="utf_8_sig").fillna("")
+    newcomers = df_users[df_users["role"].astype(str).isin(["新人薬剤師", "新人"])].copy()
+    if newcomers.empty:
+        st.info("新人薬剤師の登録がありません。")
+        return
+
+    category_map = _load_learner_categories()
+    newcomers["新人区分"] = newcomers["id"].astype(str).map(category_map).fillna("新卒")
     df_tasks_master = read_master_csv(TASK_CSV, encoding="utf_8_sig")
+
+    # 区分による絞り込みと並び替え
+    st.markdown("#### 🔎 表示条件")
+    f1, f2, f3 = st.columns([1.2, 1.2, 1.4])
+    with f1:
+        category_filter = st.multiselect(
+            "新人区分", LEARNER_CATEGORY_OPTIONS, default=LEARNER_CATEGORY_OPTIONS,
+            key="dashboard_category_filter_v1"
+        )
+    with f2:
+        sort_order = st.selectbox(
+            "並び替え", ["区分順", "氏名順", "区分順（氏名逆順）"],
+            key="dashboard_sort_order_v1"
+        )
+    with f3:
+        sort_category = st.selectbox(
+            "区分の並び順", ["新卒 → 中途 → 復帰", "中途 → 復帰 → 新卒", "復帰 → 中途 → 新卒"],
+            key="dashboard_sort_category_v1"
+        )
+
+    newcomers = newcomers[newcomers["新人区分"].isin(category_filter)].copy()
+    if newcomers.empty:
+        st.warning("選択した区分に該当する新人はいません。")
+        return
+    category_orders = {
+        "新卒 → 中途 → 復帰": ["新卒", "中途", "復帰"],
+        "中途 → 復帰 → 新卒": ["中途", "復帰", "新卒"],
+        "復帰 → 中途 → 新卒": ["復帰", "中途", "新卒"],
+    }
+    newcomers["_区分順"] = newcomers["新人区分"].map(
+        {v: i for i, v in enumerate(category_orders[sort_category])}
+    )
+    if sort_order == "氏名順":
+        newcomers = newcomers.sort_values("name", kind="stable")
+    elif sort_order == "区分順（氏名逆順）":
+        newcomers = newcomers.sort_values(["_区分順", "name"], ascending=[True, False], kind="stable")
+    else:
+        newcomers = newcomers.sort_values(["_区分順", "name"], kind="stable")
 
     summary_list = []
     for _, user in newcomers.iterrows():
-        u_id = str(user['id'])
+        u_id = str(user["id"])
         p_path = os.path.join(USERS_DIR, u_id, "my_progress.csv")
-
-        row_data = {"新人氏名": user['name'], "ID": u_id}
-
-        # ユーザー進捗読み込み
+        row_data = {
+            "新人氏名": str(user["name"]),
+            "新人区分": _learner_category_label(user["新人区分"]),
+            "ID": u_id,
+        }
         df_user_p = pd.read_csv(p_path, encoding="utf_8_sig") if os.path.exists(p_path) else pd.DataFrame(
-            columns=['カテゴリ', '項目', '習得度'])
-
-        # カテゴリ別に進捗率を計算
-        for cat_name in ["調剤室業務", "注射室業務","DI室","製剤室","ミキシング","麻薬"]:
-            # マスターからそのカテゴリの全項目を抽出
-            m_sub = df_tasks_master[df_tasks_master['カテゴリ'] == cat_name]
+            columns=["カテゴリ", "項目", "習得度"])
+        for cat_name in ["調剤室業務", "注射室業務", "DI室", "製剤室", "ミキシング", "麻薬"]:
+            m_sub = df_tasks_master[df_tasks_master["カテゴリ"] == cat_name]
             total_items = len(m_sub)
-
             if total_items > 0:
-                # ユーザーデータとマスターをマージして未着手分(1)を補完
-                merged = pd.merge(m_sub[['項目']], df_user_p[df_user_p['カテゴリ'] == cat_name][['項目', '習得度']], on='項目',
-                                  how='left')
-                merged['習得度'] = merged['習得度'].fillna(1).infer_objects(copy=False).astype(int)
-
-                # 進捗計算: (合計スコア - 項目数*1) / (項目数*4) ※習得度1=0%, 5=100%
-                current_sum = merged['習得度'].sum()
-                perc = int(((current_sum - total_items) / (total_items * 4)) * 100)
+                user_sub = df_user_p[df_user_p["カテゴリ"] == cat_name] if "カテゴリ" in df_user_p.columns else pd.DataFrame(columns=["項目", "習得度"])
+                merged = pd.merge(m_sub[["項目"]], user_sub[["項目", "習得度"]], on="項目", how="left")
+                merged["習得度"] = pd.to_numeric(merged["習得度"], errors="coerce").fillna(1).astype(int)
+                perc = int(((merged["習得度"].sum() - total_items) / (total_items * 4)) * 100)
                 row_data[f"{cat_name} 進捗"] = max(0, min(100, perc))
             else:
                 row_data[f"{cat_name} 進捗"] = 0
-
         summary_list.append(row_data)
 
-    # 進捗一覧の表示
-    if summary_list:
-        df_summary = pd.DataFrame(summary_list)
-        st.dataframe(
-            df_summary.drop(columns=["ID"]),
-            column_config={
-                "調剤室業務 進捗": st.column_config.ProgressColumn("調剤室", format="%d%%", min_value=0, max_value=100),
-                "注射室業務 進捗": st.column_config.ProgressColumn("注射室", format="%d%%", min_value=0, max_value=100),
-                "DI室 進捗": st.column_config.ProgressColumn("DI室", format="%d%%", min_value=0, max_value=100),
-                "製剤室 進捗": st.column_config.ProgressColumn("製剤室", format="%d%%", min_value=0, max_value=100),
-                "ミキシング 進捗": st.column_config.ProgressColumn("ミキシング", format="%d%%", min_value=0, max_value=100),
-                "麻薬 進捗": st.column_config.ProgressColumn("麻薬", format="%d%%", min_value=0, max_value=100),
-            },
-            hide_index=True, width='stretch'
-        )
+    df_summary = pd.DataFrame(summary_list)
+    display_df = df_summary.drop(columns=["ID"])
+    st.caption(f"表示中：{len(display_df)}名　｜　新卒は区分欄を空欄で表示")
+    st.dataframe(
+        display_df,
+        column_config={
+            "調剤室業務 進捗": st.column_config.ProgressColumn("調剤室", format="%d%%", min_value=0, max_value=100),
+            "注射室業務 進捗": st.column_config.ProgressColumn("注射室", format="%d%%", min_value=0, max_value=100),
+            "DI室 進捗": st.column_config.ProgressColumn("DI室", format="%d%%", min_value=0, max_value=100),
+            "製剤室 進捗": st.column_config.ProgressColumn("製剤室", format="%d%%", min_value=0, max_value=100),
+            "ミキシング 進捗": st.column_config.ProgressColumn("ミキシング", format="%d%%", min_value=0, max_value=100),
+            "麻薬 進捗": st.column_config.ProgressColumn("麻薬", format="%d%%", min_value=0, max_value=100),
+        },
+        hide_index=True, width="stretch"
+    )
 
     st.divider()
-    selected_name = st.selectbox("詳細を確認する新人を選択", [s["新人氏名"] for s in summary_list])
-    if st.button(f"👤 {selected_name} さんの個別詳細を表示", width='stretch'):
-        st.session_state.target_user = next(item for item in summary_list if item["新人氏名"] == selected_name)
+    name_options = {f"{r['新人氏名']}（{r['ID']}）": r for _, r in df_summary.iterrows()}
+    selected_label = st.selectbox("詳細を確認する新人を選択", list(name_options.keys()), key="dashboard_detail_select_v1")
+    if st.button("👤 選択した新人の個別詳細を表示", width="stretch", key="dashboard_show_detail_v1"):
+        st.session_state.target_user = name_options[selected_label].to_dict()
         st.session_state.show_detail = True
 
-    if st.session_state.get('show_detail'):
+    if st.session_state.get("show_detail") and st.session_state.get("target_user"):
         render_individual_detail(st.session_state.target_user, df_tasks_master)
+
 def render_individual_detail(user, df_tasks_master):
     u_id = str(user['ID'])
     user_path = os.path.join(USERS_DIR, u_id)
@@ -2508,31 +2744,52 @@ def render_matrix_view():
         st.error("マスターデータが見つかりません。")
         return
 
-    df_users = pd.read_csv(LOGIN_CSV, encoding="utf_8_sig")
-    newcomers = df_users[df_users['role'].isin(["新人薬剤師", "新人"])]
+    df_users = pd.read_csv(LOGIN_CSV, encoding="utf_8_sig").fillna("")
+    newcomers = df_users[df_users["role"].astype(str).isin(["新人薬剤師", "新人"])].copy()
+    if newcomers.empty:
+        st.info("新人薬剤師の登録がありません。")
+        return
+    category_map = _load_learner_categories()
+    newcomers["新人区分"] = newcomers["id"].astype(str).map(category_map).fillna("新卒")
     df_tasks = read_master_csv(TASK_CSV, encoding="utf_8_sig")
 
-    selected_names = st.multiselect("表示する新人を選択", newcomers['name'].tolist(), default=newcomers['name'].tolist())
-
-    if not selected_names:
+    selected_categories = st.multiselect(
+        "区分で絞り込み", LEARNER_CATEGORY_OPTIONS, default=LEARNER_CATEGORY_OPTIONS,
+        key="matrix_category_filter_v1"
+    )
+    filtered_newcomers = newcomers[newcomers["新人区分"].isin(selected_categories)].copy()
+    filtered_newcomers = filtered_newcomers.sort_values(["新人区分", "name"], kind="stable")
+    learner_labels = {
+        f"{row['name']}（{row['id']}）" + (f"｜{row['新人区分']}" if row['新人区分'] != "新卒" else ""): str(row['id'])
+        for _, row in filtered_newcomers.iterrows()
+    }
+    selected_labels = st.multiselect(
+        "表示する新人を選択", list(learner_labels.keys()), default=list(learner_labels.keys()),
+        key="matrix_learner_select_v1"
+    )
+    selected_ids = {learner_labels[label] for label in selected_labels}
+    if not selected_ids:
         st.warning("表示対象を選択してください。")
         return
+    selected_users = filtered_newcomers[filtered_newcomers["id"].astype(str).isin(selected_ids)]
+    selected_names = [f"{r['name']}（{r['id']}）" for _, r in selected_users.iterrows()]
 
     # 全員分のスコアを辞書に格納 (読み込み回数を減らす)
     all_scores = {}
-    for _, user in newcomers.iterrows():
-        if user['name'] not in selected_names: continue
+    for _, user in selected_users.iterrows():
+        display_name = f"{user['name']}（{user['id']}）"
+        if str(user['id']) not in selected_ids: continue
         p_path = f"assets/users/{user['id']}/my_progress.csv"
         if os.path.exists(p_path):
             try:
                 df_p = pd.read_csv(p_path, encoding="utf_8_sig")
                 # 文字列クレンジング
                 df_p = df_p.map(lambda x: x.strip() if isinstance(x, str) else x)
-                all_scores[user['name']] = dict(zip(df_p['項目'], df_p['習得度']))
-            except:
-                all_scores[user['name']] = {}
+                all_scores[display_name] = dict(zip(df_p['項目'], df_p['習得度']))
+            except Exception:
+                all_scores[display_name] = {}
         else:
-            all_scores[user['name']] = {}
+            all_scores[display_name] = {}
 
     def get_score(item_name, user_name):
         v = all_scores.get(user_name, {}).get(item_name, 1)  # デフォルトは習得度1
@@ -5487,8 +5744,7 @@ def render_global_navigation(current_page, is_guest=False, role="一般", user=N
         st.divider()
         st.caption("P-Quest · Pharmacy Learning")
         if st.button("🚪 ログアウト", key="pq_nav_logout", width="stretch"):
-            st.session_state.clear()
-            st.rerun()
+            logout_user()
 
 
 def render_mobile_navigation(current_page, is_guest=False):
@@ -5545,8 +5801,7 @@ def show_more_page(is_guest=False, role="一般"):
                     st.session_state.master_mode = "list"
                 st.rerun()
     if st.button("🚪 ログアウト", key="pq_more_logout", width="stretch"):
-        st.session_state.clear()
-        st.rerun()
+        logout_user()
 
 
 def render_home_card(icon, title, description, page_id, tag=""):
@@ -5692,14 +5947,84 @@ def show_mentor_home_dashboard():
     if not summaries:
         st.info("新人薬剤師がまだ登録されていません。")
     else:
+        # 新人区分を付与し、教育者ホーム上でも絞り込み・並び替えできるようにする。
+        category_map = _load_learner_categories()
+        category_order_options = {
+            "新卒 → 中途 → 復帰": ["新卒", "中途", "復帰"],
+            "中途 → 復帰 → 新卒": ["中途", "復帰", "新卒"],
+            "復帰 → 中途 → 新卒": ["復帰", "中途", "新卒"],
+        }
         for person in summaries:
+            person["新人区分"] = category_map.get(str(person["ID"]), "新卒")
+
+        st.markdown("#### 🔎 表示条件")
+        filter_col, sort_col, order_col = st.columns([1.2, 1.3, 1.5])
+        with filter_col:
+            home_category_filter = st.multiselect(
+                "新人区分",
+                LEARNER_CATEGORY_OPTIONS,
+                default=LEARNER_CATEGORY_OPTIONS,
+                key="mentor_home_category_filter_v1",
+            )
+        with sort_col:
+            home_sort_order = st.selectbox(
+                "並び替え",
+                ["区分順", "氏名順", "全体進捗が高い順", "全体進捗が低い順"],
+                key="mentor_home_sort_order_v1",
+            )
+        with order_col:
+            home_category_order = st.selectbox(
+                "区分の並び順",
+                list(category_order_options.keys()),
+                key="mentor_home_category_order_v1",
+            )
+
+        visible_summaries = [
+            person for person in summaries
+            if person.get("新人区分", "新卒") in home_category_filter
+        ]
+        category_rank = {
+            value: index
+            for index, value in enumerate(category_order_options[home_category_order])
+        }
+        if home_sort_order == "氏名順":
+            visible_summaries.sort(key=lambda person: str(person.get("新人氏名", "")))
+        elif home_sort_order == "全体進捗が高い順":
+            visible_summaries.sort(
+                key=lambda person: int(person.get("全体進捗", 0)), reverse=True
+            )
+        elif home_sort_order == "全体進捗が低い順":
+            visible_summaries.sort(
+                key=lambda person: int(person.get("全体進捗", 0))
+            )
+        else:
+            visible_summaries.sort(
+                key=lambda person: (
+                    category_rank.get(person.get("新人区分", "新卒"), 99),
+                    str(person.get("新人氏名", "")),
+                )
+            )
+
+        st.caption(
+            f"表示中：{len(visible_summaries)}名 ／ 登録新人：{len(summaries)}名"
+            "　｜　新卒は区分表示を省略"
+        )
+        if not visible_summaries:
+            st.info("選択した新人区分に該当する新人はいません。")
+
+        for person in visible_summaries:
             uid = str(person["ID"])
             name = str(person["新人氏名"])
             profile = load_staff_profile(uid)
             checklist_progress = max(0, min(100, int(person.get("全体進捗", 0))))
 
             with st.container(border=True):
-                st.markdown(f"#### 👤 {html.escape(name)}")
+                category_label = _learner_category_label(person.get("新人区分", "新卒"))
+                category_suffix = f"　<small>({html.escape(category_label)})</small>" if category_label else ""
+                st.markdown(
+                    f"#### 👤 {html.escape(name)}{category_suffix}",
+                    unsafe_allow_html=True,
+                )
                 # 部署ごとの教育プログラムを同じ新人カード内に集約
                 if programs:
                     dept_cols = st.columns(max(1, min(3, len(programs))))
@@ -6087,6 +6412,32 @@ def main():
     if "forum_view" not in st.session_state: st.session_state.forum_view = "list"
     if "temp_title" not in st.session_state: st.session_state.temp_title = ""
 
+    # 記憶Cookieから復帰。必ず本人確認画面を経由する。
+    if not st.session_state.get("logged_in") and not st.session_state.get("is_guest"):
+        cookie_controller = _get_cookie_controller()
+        if cookie_controller is not None:
+            try:
+                saved_token = cookie_controller.get(REMEMBER_COOKIE_NAME)
+                remembered_user = _read_remember_token(saved_token) if saved_token else None
+                if remembered_user:
+                    _finish_login(remembered_user, remember=False)
+                    st.session_state["identity_confirmation_required"] = True
+            except Exception:
+                pass
+    # 無操作30分は次の操作・再接続時に判定
+    if st.session_state.get("logged_in"):
+        now_ts = time.time()
+        last_ts = float(st.session_state.get("last_activity_at", now_ts))
+        if now_ts - last_ts > SESSION_IDLE_SECONDS:
+            _delete_remember_cookie()
+            st.session_state.clear()
+            st.warning("一定時間操作がなかったためログアウトしました。")
+            st.rerun()
+        st.session_state["last_activity_at"] = now_ts
+    if st.session_state.get("identity_confirmation_required") and st.session_state.get("logged_in"):
+        show_identity_confirmation_page()
+        return
+
     # --- 2. ゲートキーパー（ログイン制限） ---
     if not st.session_state['is_staff_confirmed'] and not st.session_state['is_guest']:
         show_staff_confirmation_page()
@@ -6112,6 +6463,24 @@ def main():
     current_page = st.session_state['page']
     u_role = str(st.session_state.get('user', {}).get('role', '一般'))
     is_mentor_staff = any(r in u_role for r in ["管理者", "教育係", "メンター"])
+
+    # 教育者画面は権限確認＋パスワード再認証（有効15分）を必須にする。
+    privileged_pages = {"mentor", "mentor_dashboard", "mentor_matrix", "mentor_users", "master_editor"}
+    if current_page in privileged_pages and not is_mentor_staff:
+        st.error("この画面は教育係・メンター・管理者専用です。")
+        if st.button("ホームへ戻る", key="unauthorized_mentor_back"):
+            st.session_state["page"] = "main"
+            st.rerun()
+        return
+    if current_page in privileged_pages and is_mentor_staff:
+        reauth_at = float(st.session_state.get("mentor_reauth_at", 0) or 0)
+        if time.time() - reauth_at > MENTOR_REAUTH_SECONDS:
+            st.session_state["pending_mentor_page"] = current_page
+            st.session_state["page"] = "mentor_reauth"
+            current_page = "mentor_reauth"
+    if current_page == "mentor_reauth":
+        show_mentor_reauth_page()
+        return
 
     # 全画面共通のナビゲーション
     render_global_navigation(
